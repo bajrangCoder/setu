@@ -61,6 +61,7 @@ pub enum IconName {
     Package,
     Eye,
     EyeOff,
+    Table,
 }
 
 impl IconNamed for IconName {
@@ -120,6 +121,7 @@ impl IconNamed for IconName {
             Self::Package => "icons/package.svg",
             Self::Eye => "icons/eye.svg",
             Self::EyeOff => "icons/eye-closed.svg",
+            Self::Table => "icons/table.svg",
         }
         .into()
     }
