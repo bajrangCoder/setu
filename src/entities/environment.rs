@@ -769,6 +769,20 @@ impl EnvironmentsEntity {
         self.changed(EnvironmentEvent::Changed, cx);
     }
 
+    /// Replace all variables for an environment (used by bulk edit).
+    pub fn set_variables(
+        &mut self,
+        environment_id: Uuid,
+        variables: Vec<EnvironmentVariable>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(environment) = self.get_mut(environment_id) else {
+            return;
+        };
+        environment.variables = variables;
+        self.changed(EnvironmentEvent::Changed, cx);
+    }
+
     pub fn resolve_request(
         &self,
         collection_id: Option<Uuid>,

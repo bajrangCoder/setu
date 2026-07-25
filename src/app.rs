@@ -6,7 +6,7 @@ use crate::actions::*;
 use crate::assets::Assets;
 use crate::completion::init_completion_navigation;
 use crate::theme::init_theme;
-use crate::utils::set_app_focus_handle;
+use crate::utils::{register_bulk_kv_language, set_app_focus_handle};
 use crate::views::MainView;
 
 /// Application configuration
@@ -23,6 +23,9 @@ impl SetuApp {
                 // Initialize gpui-component (must be called before using any gpui-component features)
                 gpui_component::init(cx);
                 init_completion_navigation(cx);
+
+                // Register bulk key:value tree-sitter grammar for headers/params/env editors
+                register_bulk_kv_language();
 
                 // Apply our custom color theme to gpui-component
                 init_theme(cx);
