@@ -8,6 +8,8 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputState};
 
+use std::collections::HashMap;
+
 use crate::icons::IconName;
 use crate::utils::{BULK_KV_HINT, BULK_KV_LANGUAGE, BulkKvEntry, parse_bulk_kv, serialize_bulk_kv};
 use gpui_component::ActiveTheme;
@@ -86,8 +88,19 @@ impl ParamsEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Preserve descriptions across bulk round-trips by matching keys.
+        let mut descriptions: HashMap<String, String> = HashMap::new();
+        for row in &self.param_rows {
+            let key = row.key_input.read(cx).text().to_string();
+            let description = row.description_input.read(cx).text().to_string();
+            if !key.is_empty() && !description.is_empty() {
+                descriptions.insert(key.clone(), description);
+            }
+        }
+
         self.param_rows.clear();
         for entry in entries {
+            let description = descriptions.get(&entry.key).cloned().unwrap_or_default();
             let completion_engine = self.completion_engine.clone();
             let key_input = cx.new(|cx| {
                 let input = InputState::new(window, cx)
@@ -110,8 +123,11 @@ impl ParamsEditor {
                     input
                 }
             });
-            let description_input =
-                cx.new(|cx| InputState::new(window, cx).placeholder("Description"));
+            let description_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Description")
+                    .default_value(&description)
+            });
 
             self.param_rows.push(ParamRow {
                 key_input,

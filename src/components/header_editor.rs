@@ -8,9 +8,14 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputState};
 
+use std::collections::HashMap;
+
 use crate::entities::{Header, RequestEntity};
 use crate::icons::IconName;
-use crate::utils::{BULK_KV_HINT, BULK_KV_LANGUAGE, BulkKvEntry, parse_bulk_kv, serialize_bulk_kv};
+use crate::utils::{
+    BULK_KV_HINT, BULK_KV_LANGUAGE, BulkKvEntry, parse_bulk_kv, serialize_bulk_kv,
+    upsert_bulk_kv_line,
+};
 use gpui_component::ActiveTheme;
 
 use crate::completion::{
@@ -99,8 +104,23 @@ impl HeaderEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Preserve descriptions across bulk round-trips by matching keys
+        // (headers are case-insensitive).
+        let mut descriptions: HashMap<String, String> = HashMap::new();
+        for row in &self.header_rows {
+            let key = row.key_input.read(cx).text().to_string();
+            let description = row.description_input.read(cx).text().to_string();
+            if !key.is_empty() && !description.is_empty() {
+                descriptions.insert(key.to_ascii_lowercase(), description);
+            }
+        }
+
         self.header_rows.clear();
         for entry in entries {
+            let description = descriptions
+                .get(&entry.key.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default();
             let completion_engine = self.completion_engine.clone();
             let key_input = cx.new(|cx| {
                 configure_completion(
@@ -121,8 +141,11 @@ impl HeaderEditor {
                     CompletionContext::HeaderValue,
                 )
             });
-            let description_input =
-                cx.new(|cx| InputState::new(window, cx).placeholder("Description"));
+            let description_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Description")
+                    .default_value(&description)
+            });
 
             self.header_rows.push(HeaderRow {
                 key_input,
@@ -318,24 +341,13 @@ impl HeaderEditor {
         cx: &mut Context<Self>,
     ) {
         if self.bulk_mode {
-            let mut entries = self
-                .bulk_editor
-                .as_ref()
-                .map(|editor| parse_bulk_kv(&editor.read(cx).text().to_string()))
-                .unwrap_or_default();
-            if let Some(entry) = entries
-                .iter_mut()
-                .find(|entry| entry.key.eq_ignore_ascii_case(key))
-            {
-                entry.value = value.to_string();
-                entry.enabled = true;
-            } else {
-                entries.push(BulkKvEntry::new(key, value, true));
-            }
-            let text = serialize_bulk_kv(&entries);
+            // Surgical update — do not re-serialize the whole buffer (preserves
+            // blank lines and comment-only notes while bulk-editing).
             if let Some(ref editor) = self.bulk_editor {
+                let current = editor.read(cx).text().to_string();
+                let updated = upsert_bulk_kv_line(&current, key, value, true);
                 editor.update(cx, |state, cx| {
-                    state.set_value(text, window, cx);
+                    state.set_value(updated, window, cx);
                 });
             }
             cx.notify();
@@ -376,10 +388,6 @@ impl HeaderEditor {
     /// Clear all header rows
     pub fn clear_all_headers(&mut self, cx: &mut Context<Self>) {
         self.header_rows.clear();
-        if let Some(ref editor) = self.bulk_editor {
-            // Clear without requiring Window; next enter_bulk_mode will refresh.
-            let _ = editor;
-        }
 
         // Also clear from request entity
         self.request.update(cx, |req, cx| {
