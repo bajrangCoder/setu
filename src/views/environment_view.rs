@@ -22,6 +22,7 @@ use crate::entities::{
     EnvironmentsEntity,
 };
 use crate::icons::IconName;
+use crate::utils::{BULK_KV_HINT, BULK_KV_LANGUAGE, BulkKvEntry, parse_bulk_kv, serialize_bulk_kv};
 
 struct VariableRow {
     id: Uuid,
@@ -39,6 +40,8 @@ pub struct EnvironmentView {
     search_input: Entity<InputState>,
     loaded_signature: Vec<(Uuid, bool)>,
     rows: Vec<VariableRow>,
+    bulk_mode: bool,
+    bulk_editor: Option<Entity<InputState>>,
     color_picker: Option<Entity<ColorPickerState>>,
     color_picker_environment_id: Option<Uuid>,
     color_picker_color: Option<EnvironmentColor>,
@@ -76,6 +79,8 @@ impl EnvironmentView {
             search_input,
             loaded_signature: Vec::new(),
             rows: Vec::new(),
+            bulk_mode: false,
+            bulk_editor: None,
             color_picker: None,
             color_picker_environment_id: None,
             color_picker_color: None,
@@ -95,6 +100,11 @@ impl EnvironmentView {
     }
 
     fn sync_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Don't rebuild table rows while bulk-editing; text is the source of truth.
+        if self.bulk_mode {
+            return;
+        }
+
         let environment_id = self.environment_id;
         self.sync_color_picker(Some(environment_id), window, cx);
         let variables = self
@@ -270,6 +280,119 @@ impl EnvironmentView {
             environments.clear_variables(environment_id, cx);
         });
     }
+
+    fn ensure_bulk_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bulk_editor.is_none() {
+            self.bulk_editor = Some(cx.new(|cx| {
+                InputState::new(window, cx)
+                    .code_editor(BULK_KV_LANGUAGE)
+                    .line_number(true)
+                    .searchable(true)
+                    .soft_wrap(false)
+                    .placeholder("KEY: value")
+            }));
+        }
+    }
+
+    fn current_variables_as_bulk(&self, cx: &App) -> Vec<BulkKvEntry> {
+        // Prefer live row values so unsaved keystrokes are included.
+        if !self.rows.is_empty() {
+            return self
+                .rows
+                .iter()
+                .map(|row| BulkKvEntry {
+                    key: row.key_input.read(cx).text().to_string(),
+                    value: row.value_input.read(cx).text().to_string(),
+                    enabled: row.enabled,
+                })
+                .collect();
+        }
+
+        self.environments
+            .read(cx)
+            .get(self.environment_id)
+            .map(|environment| {
+                environment
+                    .variables
+                    .iter()
+                    .map(|variable| BulkKvEntry {
+                        key: variable.key.clone(),
+                        value: variable.value.clone(),
+                        enabled: variable.enabled,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn apply_bulk_to_environment(&mut self, text: &str, cx: &mut Context<Self>) {
+        let environment_id = self.environment_id;
+        let existing = self
+            .environments
+            .read(cx)
+            .get(environment_id)
+            .map(|environment| environment.variables.clone())
+            .unwrap_or_default();
+
+        // Match by key (case-sensitive) to preserve id/secret metadata.
+        let mut used_ids = std::collections::HashSet::new();
+        let mut variables = Vec::new();
+        for entry in parse_bulk_kv(text) {
+            if entry.key.is_empty() {
+                continue;
+            }
+            let matched = existing
+                .iter()
+                .find(|variable| variable.key == entry.key && !used_ids.contains(&variable.id));
+            if let Some(previous) = matched {
+                used_ids.insert(previous.id);
+                variables.push(EnvironmentVariable {
+                    id: previous.id,
+                    key: entry.key,
+                    value: entry.value,
+                    enabled: entry.enabled,
+                    secret: previous.secret,
+                });
+            } else {
+                variables.push(EnvironmentVariable {
+                    id: Uuid::new_v4(),
+                    key: entry.key,
+                    value: entry.value,
+                    enabled: entry.enabled,
+                    secret: false,
+                });
+            }
+        }
+
+        self.environments.update(cx, |environments, cx| {
+            environments.set_variables(environment_id, variables, cx);
+        });
+        // Force row rebuild from entity state.
+        self.loaded_signature.clear();
+        self.rows.clear();
+    }
+
+    fn toggle_bulk_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bulk_mode {
+            let text = self
+                .bulk_editor
+                .as_ref()
+                .map(|editor| editor.read(cx).text().to_string())
+                .unwrap_or_default();
+            self.apply_bulk_to_environment(&text, cx);
+            self.bulk_mode = false;
+        } else {
+            let text = serialize_bulk_kv(&self.current_variables_as_bulk(cx));
+            self.ensure_bulk_editor(window, cx);
+            if let Some(ref editor) = self.bulk_editor {
+                editor.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                });
+            }
+            self.bulk_mode = true;
+        }
+        cx.notify();
+    }
 }
 
 impl Focusable for EnvironmentView {
@@ -426,38 +549,65 @@ impl Render for EnvironmentView {
                                 .small(),
                         )
                     })
-                    // Clear All Trash Button
+                    // Bulk Edit toggle
                     .child(
-                        Button::new("clear-all-env-vars-btn")
-                            .icon(IconName::Trash)
+                        Button::new("bulk-edit-env-vars-btn")
+                            .icon(if self.bulk_mode {
+                                IconName::Table
+                            } else {
+                                IconName::FilePen
+                            })
                             .ghost()
                             .small()
-                            .tooltip("Clear All")
+                            .tooltip(if self.bulk_mode {
+                                "Table View"
+                            } else {
+                                "Bulk Edit"
+                            })
                             .on_click({
                                 let this = this.clone();
-                                move |_, _, cx| {
+                                move |_, window, cx| {
                                     this.update(cx, |view, cx| {
-                                        view.clear_all_variables(cx);
+                                        view.toggle_bulk_mode(window, cx);
                                     });
                                 }
                             }),
                     )
-                    // Add New Variable Button
-                    .child(
-                        Button::new("add-env-var-btn")
-                            .icon(IconName::Plus)
-                            .ghost()
-                            .small()
-                            .tooltip("Add Variable")
-                            .on_click({
-                                let envs = self.environments.clone();
-                                move |_, _, cx| {
-                                    envs.update(cx, |environments, cx| {
-                                        environments.add_variable(environment_id, cx);
-                                    });
-                                }
-                            }),
-                    )
+                    // Clear All Trash Button (table mode only)
+                    .when(!self.bulk_mode, |element| {
+                        element
+                            .child(
+                                Button::new("clear-all-env-vars-btn")
+                                    .icon(IconName::Trash)
+                                    .ghost()
+                                    .small()
+                                    .tooltip("Clear All")
+                                    .on_click({
+                                        let this = this.clone();
+                                        move |_, _, cx| {
+                                            this.update(cx, |view, cx| {
+                                                view.clear_all_variables(cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                            // Add New Variable Button
+                            .child(
+                                Button::new("add-env-var-btn")
+                                    .icon(IconName::Plus)
+                                    .ghost()
+                                    .small()
+                                    .tooltip("Add Variable")
+                                    .on_click({
+                                        let envs = self.environments.clone();
+                                        move |_, _, cx| {
+                                            envs.update(cx, |environments, cx| {
+                                                environments.add_variable(environment_id, cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                    })
                     // Dropdown menu
                     .child(
                         Button::new(SharedString::from(format!("env-actions-{environment_id}")))
@@ -496,6 +646,52 @@ impl Render for EnvironmentView {
                             }),
                     ),
             );
+
+        let bulk_mode = self.bulk_mode;
+
+        // Bulk editor content
+        if bulk_mode {
+            let bulk_container = div()
+                .id("env-variables-bulk-container")
+                .track_focus(&self.focus_handle)
+                .flex()
+                .flex_col()
+                .w_full()
+                .flex_1()
+                .overflow_hidden()
+                .bg(theme.muted)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(px(28.0))
+                        .px(px(16.0))
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.5))
+                        .bg(theme.secondary.opacity(0.5))
+                        .text_color(theme.muted_foreground.opacity(0.8))
+                        .text_size(px(10.0))
+                        .child(BULK_KV_HINT),
+                )
+                .child(
+                    div()
+                        .id("env-bulk-editor")
+                        .flex_1()
+                        .overflow_hidden()
+                        .when_some(self.bulk_editor.as_ref(), |el, editor| {
+                            el.child(Input::new(editor).appearance(false).size_full().p_0())
+                        }),
+                );
+
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(header)
+                .child(bulk_container)
+                .into_any_element();
+        }
 
         // Filter rows based on search input
         let search_query = self.search_input.read(cx).text().to_string().to_lowercase();

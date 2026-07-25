@@ -10,6 +10,7 @@ use gpui_component::input::{Input, InputState};
 
 use crate::entities::{Header, RequestEntity};
 use crate::icons::IconName;
+use crate::utils::{BULK_KV_HINT, BULK_KV_LANGUAGE, BulkKvEntry, parse_bulk_kv, serialize_bulk_kv};
 use gpui_component::ActiveTheme;
 
 use crate::completion::{
@@ -35,6 +36,8 @@ pub struct HeaderEditor {
     request: Entity<RequestEntity>,
     header_rows: Vec<HeaderRow>,
     pending_initial_headers: Option<Vec<(String, String, bool)>>,
+    bulk_mode: bool,
+    bulk_editor: Option<Entity<InputState>>,
     focus_handle: FocusHandle,
     completion_engine: Option<CompletionEngine>,
 }
@@ -55,6 +58,8 @@ impl HeaderEditor {
             request,
             header_rows: Vec::new(),
             pending_initial_headers: None,
+            bulk_mode: false,
+            bulk_editor: None,
             focus_handle: cx.focus_handle(),
             completion_engine,
         };
@@ -62,6 +67,103 @@ impl HeaderEditor {
         editor.sync_headers_from_request(cx);
 
         editor
+    }
+
+    fn ensure_bulk_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bulk_editor.is_none() {
+            self.bulk_editor = Some(cx.new(|cx| {
+                InputState::new(window, cx)
+                    .code_editor(BULK_KV_LANGUAGE)
+                    .line_number(true)
+                    .searchable(true)
+                    .soft_wrap(false)
+                    .placeholder("Key: Value")
+            }));
+        }
+    }
+
+    fn rows_as_bulk_entries(&self, cx: &App) -> Vec<BulkKvEntry> {
+        self.header_rows
+            .iter()
+            .map(|row| BulkKvEntry {
+                key: row.key_input.read(cx).text().to_string(),
+                value: row.value_input.read(cx).text().to_string(),
+                enabled: row.enabled,
+            })
+            .collect()
+    }
+
+    fn replace_from_bulk_entries(
+        &mut self,
+        entries: Vec<BulkKvEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.header_rows.clear();
+        for entry in entries {
+            let completion_engine = self.completion_engine.clone();
+            let key_input = cx.new(|cx| {
+                configure_completion(
+                    InputState::new(window, cx)
+                        .placeholder("Header name")
+                        .default_value(&entry.key),
+                    completion_engine.as_ref(),
+                    CompletionContext::HeaderName,
+                )
+            });
+            let completion_engine = self.completion_engine.clone();
+            let value_input = cx.new(|cx| {
+                configure_completion(
+                    InputState::new(window, cx)
+                        .placeholder("Value")
+                        .default_value(&entry.value),
+                    completion_engine.as_ref(),
+                    CompletionContext::HeaderValue,
+                )
+            });
+            let description_input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Description"));
+
+            self.header_rows.push(HeaderRow {
+                key_input,
+                value_input,
+                description_input,
+                enabled: entry.enabled,
+            });
+        }
+    }
+
+    pub fn toggle_bulk_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bulk_mode {
+            self.exit_bulk_mode(window, cx);
+        } else {
+            self.enter_bulk_mode(window, cx);
+        }
+    }
+
+    fn enter_bulk_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.populate_pending_headers(window, cx);
+        let text = serialize_bulk_kv(&self.rows_as_bulk_entries(cx));
+        self.ensure_bulk_editor(window, cx);
+        if let Some(ref editor) = self.bulk_editor {
+            editor.update(cx, |state, cx| {
+                state.set_value(text, window, cx);
+            });
+        }
+        self.bulk_mode = true;
+        cx.notify();
+    }
+
+    fn exit_bulk_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self
+            .bulk_editor
+            .as_ref()
+            .map(|editor| editor.read(cx).text().to_string())
+            .unwrap_or_default();
+        let entries = parse_bulk_kv(&text);
+        self.replace_from_bulk_entries(entries, window, cx);
+        self.bulk_mode = false;
+        cx.notify();
     }
 
     fn sync_headers_from_request(&mut self, cx: &mut Context<Self>) {
@@ -215,6 +317,31 @@ impl HeaderEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.bulk_mode {
+            let mut entries = self
+                .bulk_editor
+                .as_ref()
+                .map(|editor| parse_bulk_kv(&editor.read(cx).text().to_string()))
+                .unwrap_or_default();
+            if let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| entry.key.eq_ignore_ascii_case(key))
+            {
+                entry.value = value.to_string();
+                entry.enabled = true;
+            } else {
+                entries.push(BulkKvEntry::new(key, value, true));
+            }
+            let text = serialize_bulk_kv(&entries);
+            if let Some(ref editor) = self.bulk_editor {
+                editor.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                });
+            }
+            cx.notify();
+            return;
+        }
+
         // Check if header with this key already exists
         for row in &self.header_rows {
             let existing_key = row.key_input.read(cx).text().to_string();
@@ -249,6 +376,10 @@ impl HeaderEditor {
     /// Clear all header rows
     pub fn clear_all_headers(&mut self, cx: &mut Context<Self>) {
         self.header_rows.clear();
+        if let Some(ref editor) = self.bulk_editor {
+            // Clear without requiring Window; next enter_bulk_mode will refresh.
+            let _ = editor;
+        }
 
         // Also clear from request entity
         self.request.update(cx, |req, cx| {
@@ -276,6 +407,24 @@ impl HeaderEditor {
     }
 
     pub fn get_headers(&self, cx: &App) -> Vec<Header> {
+        if self.bulk_mode {
+            return self
+                .bulk_editor
+                .as_ref()
+                .map(|editor| {
+                    parse_bulk_kv(&editor.read(cx).text().to_string())
+                        .into_iter()
+                        .filter(|entry| !entry.key.is_empty())
+                        .map(|entry| Header {
+                            key: entry.key,
+                            value: entry.value,
+                            enabled: entry.enabled,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+
         self.header_rows
             .iter()
             .map(|row| Header {
@@ -300,6 +449,7 @@ impl Render for HeaderEditor {
 
         let theme = cx.theme();
         let this = cx.entity().clone();
+        let bulk_mode = self.bulk_mode;
 
         div()
             .id("header-editor-container")
@@ -326,7 +476,11 @@ impl Render for HeaderEditor {
                             .text_color(theme.muted_foreground)
                             .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Header List"),
+                            .child(if bulk_mode {
+                                "Bulk Edit Headers"
+                            } else {
+                                "Header List"
+                            }),
                     )
                     .child(
                         div()
@@ -335,219 +489,263 @@ impl Render for HeaderEditor {
                             .items_center()
                             .gap(px(4.0))
                             .child(
-                                Button::new("clear-all-headers-btn")
-                                    .icon(IconName::Trash)
+                                Button::new("bulk-edit-headers-btn")
+                                    .icon(if bulk_mode {
+                                        IconName::Table
+                                    } else {
+                                        IconName::FilePen
+                                    })
                                     .ghost()
                                     .xsmall()
-                                    .tooltip("Clear All")
-                                    .on_click({
-                                        let this = this.clone();
-                                        move |_, _, cx| {
-                                            this.update(cx, |editor, cx| {
-                                                editor.clear_all_headers(cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new("add-header-btn")
-                                    .icon(IconName::Plus)
-                                    .ghost()
-                                    .xsmall()
-                                    .tooltip("Add New")
+                                    .tooltip(if bulk_mode { "Table View" } else { "Bulk Edit" })
                                     .on_click({
                                         let this = this.clone();
                                         move |_, window, cx| {
                                             this.update(cx, |editor, cx| {
-                                                editor.add_header(window, cx);
+                                                editor.toggle_bulk_mode(window, cx);
                                             });
                                         }
                                     }),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .h(px(28.0))
-                    .px(px(16.0))
-                    .border_b_1()
-                    .border_color(theme.border.opacity(0.5))
-                    .bg(theme.secondary.opacity(0.5))
-                    .child(div().w(px(24.0)))
-                    .child(div().w(px(32.0)))
-                    .child(
-                        div()
-                            .w(px(150.0))
-                            .min_w(px(150.0))
-                            .text_color(theme.muted_foreground.opacity(0.7))
-                            .text_size(px(10.0))
-                            .child("Key"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(theme.muted_foreground.opacity(0.7))
-                            .text_size(px(10.0))
-                            .child("Value"),
-                    )
-                    .child(
-                        div()
-                            .w(px(150.0))
-                            .min_w(px(150.0))
-                            .text_color(theme.muted_foreground.opacity(0.7))
-                            .text_size(px(10.0))
-                            .child("Description"),
-                    )
-                    .child(div().w(px(40.0))),
-            )
-            .child(
-                div()
-                    .id("header-rows-scroll")
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .children(self.header_rows.iter().enumerate().map(|(idx, row)| {
-                        let this_toggle = this.clone();
-                        let this_remove = this.clone();
-                        let this_drop = this.clone();
-                        let enabled = row.enabled;
-
-                        div()
-                            .id(ElementId::from(SharedString::from(format!(
-                                "header-row-{}",
-                                idx
-                            ))))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .min_h(px(36.0))
-                            .px(px(16.0))
-                            .border_b_1()
-                            .border_color(theme.border.opacity(0.3))
-                            .hover(|s| s.bg(theme.secondary.opacity(0.3)))
-                            .when(!enabled, |el| el.opacity(0.5))
-                            .on_drop(move |dragged: &DraggedHeader, _, cx| {
-                                this_drop.update(cx, |editor, cx| {
-                                    editor.move_header(dragged.index, idx, cx);
-                                });
-                            })
-                            .drag_over::<DraggedHeader>(|style, _, _, cx| {
-                                let theme = cx.theme();
-                                style.bg(theme.primary.opacity(0.15))
-                            })
-                            .child(
-                                div()
-                                    .id(ElementId::from(SharedString::from(format!(
-                                        "header-drag-handle-{}",
-                                        idx
-                                    ))))
-                                    .w(px(24.0))
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_grab()
-                                    .on_drag(
-                                        DraggedHeader {
-                                            index: idx,
-                                            key: row.key_input.read(cx).text().to_string(),
-                                            value: row.value_input.read(cx).text().to_string(),
-                                        },
-                                        |dragged, _, _, cx| {
-                                            cx.new(|_| HeaderDragPreview {
-                                                key: dragged.key.clone(),
-                                                value: dragged.value.clone(),
-                                            })
-                                        },
-                                    )
-                                    .child(
-                                        gpui_component::Icon::new(IconName::GripVertical)
-                                            .size(px(14.0))
-                                            .text_color(theme.muted_foreground.opacity(0.5)),
-                                    ),
                             )
-                            .child(
-                                div()
-                                    .w(px(32.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Checkbox::new(SharedString::from(format!(
-                                            "header-checkbox-{}",
-                                            idx
-                                        )))
-                                        .checked(enabled)
-                                        .on_click(
-                                            move |_checked, _, cx| {
-                                                this_toggle.update(cx, |editor, cx| {
-                                                    editor.toggle_header(idx, cx);
-                                                });
-                                            },
-                                        ),
-                                    ),
-                            )
-                            .child(div().w(px(150.0)).min_w(px(150.0)).pr(px(8.0)).child(
-                                CompletionInput::new(
-                                    &row.key_input,
-                                    Input::new(&row.key_input).appearance(false).xsmall(),
-                                ),
-                            ))
-                            .child(div().flex_1().pr(px(8.0)).child(CompletionInput::new(
-                                &row.value_input,
-                                Input::new(&row.value_input).appearance(false).xsmall(),
-                            )))
-                            .child(
-                                div().w(px(150.0)).min_w(px(150.0)).pr(px(8.0)).child(
-                                    Input::new(&row.description_input)
-                                        .appearance(false)
-                                        .xsmall(),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(40.0))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_end()
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "remove-header-{}",
-                                            idx
-                                        )))
+                            .when(!bulk_mode, |el| {
+                                el.child(
+                                    Button::new("clear-all-headers-btn")
                                         .icon(IconName::Trash)
                                         .ghost()
                                         .xsmall()
-                                        .tooltip("Remove")
-                                        .on_click(
+                                        .tooltip("Clear All")
+                                        .on_click({
+                                            let this = this.clone();
                                             move |_, _, cx| {
+                                                this.update(cx, |editor, cx| {
+                                                    editor.clear_all_headers(cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new("add-header-btn")
+                                        .icon(IconName::Plus)
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip("Add New")
+                                        .on_click({
+                                            let this = this.clone();
+                                            move |_, window, cx| {
+                                                this.update(cx, |editor, cx| {
+                                                    editor.add_header(window, cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+            .when(bulk_mode, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(px(28.0))
+                        .px(px(16.0))
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.5))
+                        .bg(theme.secondary.opacity(0.5))
+                        .text_color(theme.muted_foreground.opacity(0.8))
+                        .text_size(px(10.0))
+                        .child(BULK_KV_HINT),
+                )
+                .child(
+                    div()
+                        .id("header-bulk-editor")
+                        .flex_1()
+                        .overflow_hidden()
+                        .when_some(self.bulk_editor.as_ref(), |el, editor| {
+                            el.child(Input::new(editor).appearance(false).size_full().p_0())
+                        }),
+                )
+            })
+            .when(!bulk_mode, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(px(28.0))
+                        .px(px(16.0))
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.5))
+                        .bg(theme.secondary.opacity(0.5))
+                        .child(div().w(px(24.0)))
+                        .child(div().w(px(32.0)))
+                        .child(
+                            div()
+                                .w(px(150.0))
+                                .min_w(px(150.0))
+                                .text_color(theme.muted_foreground.opacity(0.7))
+                                .text_size(px(10.0))
+                                .child("Key"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(theme.muted_foreground.opacity(0.7))
+                                .text_size(px(10.0))
+                                .child("Value"),
+                        )
+                        .child(
+                            div()
+                                .w(px(150.0))
+                                .min_w(px(150.0))
+                                .text_color(theme.muted_foreground.opacity(0.7))
+                                .text_size(px(10.0))
+                                .child("Description"),
+                        )
+                        .child(div().w(px(40.0))),
+                )
+                .child(
+                    div()
+                        .id("header-rows-scroll")
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .children(self.header_rows.iter().enumerate().map(|(idx, row)| {
+                            let this_toggle = this.clone();
+                            let this_remove = this.clone();
+                            let this_drop = this.clone();
+                            let enabled = row.enabled;
+
+                            div()
+                                .id(ElementId::from(SharedString::from(format!(
+                                    "header-row-{}",
+                                    idx
+                                ))))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .min_h(px(36.0))
+                                .px(px(16.0))
+                                .border_b_1()
+                                .border_color(theme.border.opacity(0.3))
+                                .hover(|s| s.bg(theme.secondary.opacity(0.3)))
+                                .when(!enabled, |el| el.opacity(0.5))
+                                .on_drop(move |dragged: &DraggedHeader, _, cx| {
+                                    this_drop.update(cx, |editor, cx| {
+                                        editor.move_header(dragged.index, idx, cx);
+                                    });
+                                })
+                                .drag_over::<DraggedHeader>(|style, _, _, cx| {
+                                    let theme = cx.theme();
+                                    style.bg(theme.primary.opacity(0.15))
+                                })
+                                .child(
+                                    div()
+                                        .id(ElementId::from(SharedString::from(format!(
+                                            "header-drag-handle-{}",
+                                            idx
+                                        ))))
+                                        .w(px(24.0))
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_grab()
+                                        .on_drag(
+                                            DraggedHeader {
+                                                index: idx,
+                                                key: row.key_input.read(cx).text().to_string(),
+                                                value: row.value_input.read(cx).text().to_string(),
+                                            },
+                                            |dragged, _, _, cx| {
+                                                cx.new(|_| HeaderDragPreview {
+                                                    key: dragged.key.clone(),
+                                                    value: dragged.value.clone(),
+                                                })
+                                            },
+                                        )
+                                        .child(
+                                            gpui_component::Icon::new(IconName::GripVertical)
+                                                .size(px(14.0))
+                                                .text_color(theme.muted_foreground.opacity(0.5)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(32.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Checkbox::new(SharedString::from(format!(
+                                                "header-checkbox-{}",
+                                                idx
+                                            )))
+                                            .checked(enabled)
+                                            .on_click(move |_checked, _, cx| {
+                                                this_toggle.update(cx, |editor, cx| {
+                                                    editor.toggle_header(idx, cx);
+                                                });
+                                            }),
+                                        ),
+                                )
+                                .child(div().w(px(150.0)).min_w(px(150.0)).pr(px(8.0)).child(
+                                    CompletionInput::new(
+                                        &row.key_input,
+                                        Input::new(&row.key_input).appearance(false).xsmall(),
+                                    ),
+                                ))
+                                .child(div().flex_1().pr(px(8.0)).child(CompletionInput::new(
+                                    &row.value_input,
+                                    Input::new(&row.value_input).appearance(false).xsmall(),
+                                )))
+                                .child(
+                                    div().w(px(150.0)).min_w(px(150.0)).pr(px(8.0)).child(
+                                        Input::new(&row.description_input)
+                                            .appearance(false)
+                                            .xsmall(),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(40.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_end()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "remove-header-{}",
+                                                idx
+                                            )))
+                                            .icon(IconName::Trash)
+                                            .ghost()
+                                            .xsmall()
+                                            .tooltip("Remove")
+                                            .on_click(move |_, _, cx| {
                                                 this_remove.update(cx, |editor, cx| {
                                                     editor.remove_header(idx, cx);
                                                 });
-                                            },
+                                            }),
                                         ),
-                                    ),
+                                )
+                        }))
+                        .when(self.header_rows.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .justify_center()
+                                    .py(px(40.0))
+                                    .text_color(theme.muted_foreground.opacity(0.5))
+                                    .text_size(px(12.0))
+                                    .child("No headers. Click + to add one."),
                             )
-                    }))
-                    .when(self.header_rows.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .items_center()
-                                .justify_center()
-                                .py(px(40.0))
-                                .text_color(theme.muted_foreground.opacity(0.5))
-                                .text_size(px(12.0))
-                                .child("No headers. Click + to add one."),
-                        )
-                    }),
-            )
+                        }),
+                )
+            })
     }
 }
 
