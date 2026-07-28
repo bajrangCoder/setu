@@ -1,7 +1,7 @@
 use anyhow::Result;
 use gpui::{
-    App, Context, Entity, Focusable, Global, IntoElement, ParentElement, RenderOnce, Styled,
-    Subscription, Task, WeakEntity, Window, div,
+    App, Context, Entity, Focusable, Global, IntoElement, RenderOnce, Subscription, Task,
+    WeakEntity, Window,
 };
 use gpui_component::input::{
     CompletionProvider, Input, InputState, MoveDown, MoveUp, Rope, RopeExt,
@@ -184,7 +184,9 @@ impl RenderOnce for CompletionInput {
         if !registry.inputs.iter().any(|input| input == &self.state) {
             registry.inputs.push(self.state.downgrade());
         }
-        div().w_full().child(self.input)
+        // Pass the Input through unchanged so size/height styles (e.g. h_full)
+        // are not stripped by an intermediate layout wrapper.
+        self.input
     }
 }
 

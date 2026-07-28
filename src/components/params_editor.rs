@@ -14,7 +14,9 @@ use crate::icons::IconName;
 use crate::utils::{BULK_KV_HINT, BULK_KV_LANGUAGE, BulkKvEntry, parse_bulk_kv, serialize_bulk_kv};
 use gpui_component::ActiveTheme;
 
-use crate::completion::{CompletionContext, CompletionEngine, CompletionInput};
+use crate::completion::{
+    CompletionContext, CompletionEngine, CompletionInput, configure_completion,
+};
 
 pub struct ParamRow {
     pub key_input: Entity<InputState>,
@@ -60,13 +62,18 @@ impl ParamsEditor {
 
     fn ensure_bulk_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.bulk_editor.is_none() {
+            let completion_engine = self.completion_engine.clone();
             self.bulk_editor = Some(cx.new(|cx| {
-                InputState::new(window, cx)
-                    .code_editor(BULK_KV_LANGUAGE)
-                    .line_number(true)
-                    .searchable(true)
-                    .soft_wrap(false)
-                    .placeholder("key: value")
+                configure_completion(
+                    InputState::new(window, cx)
+                        .code_editor(BULK_KV_LANGUAGE)
+                        .line_number(true)
+                        .searchable(true)
+                        .soft_wrap(false)
+                        .placeholder("key: value"),
+                    completion_engine.as_ref(),
+                    CompletionContext::QueryValue,
+                )
             }));
         }
     }
@@ -397,9 +404,16 @@ impl Render for ParamsEditor {
                     div()
                         .id("params-bulk-editor")
                         .flex_1()
+                        .min_h_0()
+                        .w_full()
                         .overflow_hidden()
                         .when_some(self.bulk_editor.as_ref(), |el, editor| {
-                            el.child(Input::new(editor).appearance(false).size_full().p_0())
+                            el.child(CompletionInput::new(
+                                editor,
+                                // Multi-line Input defaults to h_auto (content height);
+                                // h_full makes it fill the bulk panel.
+                                Input::new(editor).appearance(false).h_full().w_full().p_0(),
+                            ))
                         }),
                 )
             })
