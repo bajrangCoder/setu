@@ -1661,21 +1661,28 @@ impl MainView {
         }
     }
 
-    /// Close a tab
+    /// Close a tab. Closing the last tab opens a fresh default tab instead of leaving empty.
     pub fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.tabs.len() > 1 && index < self.tabs.len() {
-            self.cancel_in_flight_for_tab(index, cx);
-            self.tabs.remove(index);
-
-            // Adjust active index
-            if self.active_tab_index >= self.tabs.len() {
-                self.active_tab_index = self.tabs.len() - 1;
-            } else if index < self.active_tab_index {
-                self.active_tab_index -= 1;
-            }
-
-            cx.notify();
+        if index >= self.tabs.len() {
+            return;
         }
+
+        self.cancel_in_flight_for_tab(index, cx);
+        self.tabs.remove(index);
+
+        if self.tabs.is_empty() {
+            self.new_tab(cx);
+            return;
+        }
+
+        // Adjust active index
+        if self.active_tab_index >= self.tabs.len() {
+            self.active_tab_index = self.tabs.len() - 1;
+        } else if index < self.active_tab_index {
+            self.active_tab_index -= 1;
+        }
+
+        cx.notify();
     }
 
     /// Rename a tab (marks as custom since user explicitly renamed)
@@ -2858,11 +2865,8 @@ impl MainView {
 
     pub fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
         self.cancel_in_flight_for_all_tabs(cx);
-        while self.tabs.len() > 1 {
-            self.tabs.pop();
-        }
-        self.active_tab_index = 0;
-        cx.notify();
+        self.tabs.clear();
+        self.new_tab(cx);
     }
 
     pub fn close_current_other_tabs(&mut self, cx: &mut Context<Self>) {
