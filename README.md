@@ -9,7 +9,7 @@
 
 ### 1. REST Client & Response Inspector
 
-![REST Client](./assets/demo_1.png)
+![REST Client](./assets/demo.png)
 
 ---
 
