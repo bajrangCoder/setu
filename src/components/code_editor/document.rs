@@ -703,22 +703,24 @@ fn append_source(
 }
 
 fn collect_folds(
-    node: Node<'_>,
+    root: Node<'_>,
     source: &str,
     language: CodeLanguage,
     folds: &mut Vec<FoldRegion>,
 ) {
-    if node.start_position().row < node.end_position().row
-        && let Some(fold) = fold_for_node(node, language)
-    {
-        folds.push(fold);
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.end_byte() <= source.len() {
-            collect_folds(child, source, language, folds);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.start_position().row < node.end_position().row
+            && let Some(fold) = fold_for_node(node, language)
+        {
+            folds.push(fold);
         }
+
+        let mut cursor = node.walk();
+        stack.extend(
+            node.children(&mut cursor)
+                .filter(|child| child.end_byte() <= source.len()),
+        );
     }
 }
 
@@ -1006,6 +1008,16 @@ mod tests {
             .find(|fold| fold.kind == FoldKind::Array)
             .expect("items array");
         assert_eq!(items.placeholder, " 3 items ");
+    }
+
+    #[test]
+    fn deeply_nested_json_collects_folds_without_call_stack_recursion() {
+        const DEPTH: usize = 10_000;
+        let source = format!("{}\n0{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
+
+        let document = EditorDocument::new(source);
+
+        assert_eq!(document.folds().len(), DEPTH);
     }
 
     #[test]
