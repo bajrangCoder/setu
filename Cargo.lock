@@ -5506,7 +5506,10 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tree-sitter",
+ "tree-sitter-json",
  "tree-sitter-properties",
+ "unicode-segmentation",
  "urlencoding",
  "uuid",
 ]
