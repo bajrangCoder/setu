@@ -12,7 +12,9 @@ use gpui_component::{ActiveTheme as _, Icon, Sizable as _};
 use std::ops::Range;
 
 use super::document::{DisplayLine, DisplaySegment, EditorDocument, SyntaxKind};
-use super::state::{CodeEditorState, EDITOR_CONTEXT, FoldHitbox, TAB_SIZE, VisibleLineLayout};
+use super::state::{
+    CodeEditorState, EDITOR_CONTEXT, EDITOR_LINE_HEIGHT, FoldHitbox, TAB_SIZE, VisibleLineLayout,
+};
 use crate::icons::IconName;
 
 const MIN_GUTTER_WIDTH: Pixels = px(58.0);
@@ -985,7 +987,7 @@ impl Render for CodeEditorState {
             .on_action(cx.listener(Self::close_search_action))
             .font_family(cx.theme().mono_font_family.clone())
             .text_size(px(12.0))
-            .line_height(px(20.0))
+            .line_height(EDITOR_LINE_HEIGHT)
             .bg(cx.theme().muted)
             .child(editor_viewport)
             .child(

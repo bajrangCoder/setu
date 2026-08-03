@@ -12,6 +12,8 @@ use super::document::{CodeLanguage, EditorDocument};
 
 pub(super) const EDITOR_CONTEXT: &str = "SetuCodeEditor";
 pub(super) const TAB_SIZE: usize = 2;
+pub(super) const EDITOR_LINE_HEIGHT: Pixels = gpui::px(20.0);
+const MAX_EDIT_HISTORY_ENTRIES: usize = 300;
 
 actions!(
     setu_code_editor,
@@ -169,6 +171,17 @@ struct Edit {
     new_text: String,
     before: Selection,
     after: Selection,
+}
+
+fn push_edit_history(history: &mut Vec<Edit>, edit: Edit) {
+    let excess = history
+        .len()
+        .saturating_add(1)
+        .saturating_sub(MAX_EDIT_HISTORY_ENTRIES);
+    if excess > 0 {
+        history.drain(..excess);
+    }
+    history.push(edit);
 }
 
 pub struct CodeEditorState {
@@ -451,7 +464,7 @@ impl CodeEditorState {
                 scroll_offset.x -= cursor_x - (viewport.right() - gpui::px(20.0));
             }
         } else {
-            let target_y = gpui::px(display_row as f32 * 20.0);
+            let target_y = EDITOR_LINE_HEIGHT * display_row as f32;
             scroll_offset.y = -(target_y - viewport.size.height / 2.0);
         }
         let max = self.scroll_handle.max_offset();
@@ -544,13 +557,16 @@ impl CodeEditorState {
         self.marked_range = None;
         self.preferred_column = None;
         if record_undo {
-            self.undo_stack.push(Edit {
-                start,
-                old_text,
-                new_text: text.to_string(),
-                before,
-                after: self.selection.clone(),
-            });
+            push_edit_history(
+                &mut self.undo_stack,
+                Edit {
+                    start,
+                    old_text,
+                    new_text: text.to_string(),
+                    before,
+                    after: self.selection.clone(),
+                },
+            );
             self.redo_stack.clear();
         }
         self.refresh_search_matches(cx);
@@ -638,7 +654,7 @@ impl CodeEditorState {
 
     fn page_row_count(&self) -> isize {
         self.viewport_bounds
-            .map(|bounds| (bounds.size.height / gpui::px(20.0)).floor().max(1.0) as isize)
+            .map(|bounds| (bounds.size.height / EDITOR_LINE_HEIGHT).floor().max(1.0) as isize)
             .unwrap_or(20)
     }
 
@@ -1235,7 +1251,7 @@ impl CodeEditorState {
         self.document
             .replace(edit.start..edit.start + edit.new_text.len(), &edit.old_text);
         self.selection = edit.before.clone();
-        self.redo_stack.push(edit);
+        push_edit_history(&mut self.redo_stack, edit);
         self.refresh_search_matches(cx);
         cx.notify();
         cx.emit(CodeEditorEvent::Change);
@@ -1251,7 +1267,7 @@ impl CodeEditorState {
         self.document
             .replace(edit.start..edit.start + edit.old_text.len(), &edit.new_text);
         self.selection = edit.after.clone();
-        self.undo_stack.push(edit);
+        push_edit_history(&mut self.undo_stack, edit);
         self.refresh_search_matches(cx);
         cx.notify();
         cx.emit(CodeEditorEvent::Change);
@@ -1463,8 +1479,8 @@ fn selection_autoscroll_delta(position: Point<Pixels>, viewport: Bounds<Pixels>)
 #[cfg(test)]
 mod tests {
     use super::{
-        EditorDocument, find_matches, line_range_at, selection_autoscroll_delta,
-        transform_line_indentation, word_range_at,
+        Edit, EditorDocument, MAX_EDIT_HISTORY_ENTRIES, Selection, find_matches, line_range_at,
+        push_edit_history, selection_autoscroll_delta, transform_line_indentation, word_range_at,
     };
     use gpui::{Bounds, point, px, size};
 
@@ -1504,6 +1520,33 @@ mod tests {
         let (outdented, first_removed) = transform_line_indentation(&indented, true);
         assert_eq!(outdented, source);
         assert_eq!(first_removed, 2);
+    }
+
+    #[test]
+    fn edit_history_drops_oldest_entries_at_the_limit() {
+        let mut history = Vec::new();
+        for start in 0..MAX_EDIT_HISTORY_ENTRIES + 5 {
+            push_edit_history(
+                &mut history,
+                Edit {
+                    start,
+                    old_text: String::new(),
+                    new_text: "x".to_string(),
+                    before: Selection {
+                        range: start..start,
+                        reversed: false,
+                    },
+                    after: Selection {
+                        range: start + 1..start + 1,
+                        reversed: false,
+                    },
+                },
+            );
+        }
+
+        assert_eq!(history.len(), MAX_EDIT_HISTORY_ENTRIES);
+        assert_eq!(history.first().unwrap().start, 5);
+        assert_eq!(history.last().unwrap().start, MAX_EDIT_HISTORY_ENTRIES + 4);
     }
 
     #[test]

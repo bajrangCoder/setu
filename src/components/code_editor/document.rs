@@ -322,7 +322,7 @@ impl EditorDocument {
         self.folds
             .iter()
             .filter(|fold| fold.start_row == row)
-            .min_by_key(|fold| fold.range.end - fold.range.start)
+            .max_by_key(|fold| fold.range.end - fold.range.start)
     }
 
     pub fn toggle_fold(&mut self, fold_start: usize) -> bool {
@@ -1006,6 +1006,23 @@ mod tests {
             .find(|fold| fold.kind == FoldKind::Array)
             .expect("items array");
         assert_eq!(items.placeholder, " 3 items ");
+    }
+
+    #[test]
+    fn gutter_fold_prefers_outermost_construct_on_shared_start_row() {
+        let document = EditorDocument::with_language(
+            "function build() { return {\n  value: 1\n}; }",
+            CodeLanguage::JavaScript,
+        );
+        let fold = document.fold_starting_on_row(0).expect("row zero fold");
+
+        assert_eq!(fold.kind, FoldKind::Block);
+        assert!(
+            document
+                .folds()
+                .iter()
+                .any(|candidate| candidate.kind == FoldKind::Object && candidate.start_row == 0)
+        );
     }
 
     #[test]
