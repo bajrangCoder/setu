@@ -1,28 +1,156 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
+use tree_sitter::{
+    InputEdit, Language, Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree,
+};
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum CodeLanguage {
+    #[default]
+    PlainText,
+    Json,
+    Html,
+    Xml,
+    Css,
+    JavaScript,
+}
+
+impl CodeLanguage {
+    pub fn from_content_type(content_type: Option<&str>) -> Self {
+        let mime = content_type
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+
+        if mime == "application/json" || mime == "text/json" || mime.ends_with("+json") {
+            Self::Json
+        } else if mime == "text/html" || mime == "application/xhtml+xml" {
+            Self::Html
+        } else if mime == "application/xml" || mime == "text/xml" || mime.ends_with("+xml") {
+            Self::Xml
+        } else if mime == "text/css" {
+            Self::Css
+        } else if mime.contains("javascript") || mime.contains("ecmascript") {
+            Self::JavaScript
+        } else {
+            Self::PlainText
+        }
+    }
+
+    fn grammar(self) -> Option<(Language, &'static str)> {
+        match self {
+            Self::PlainText => None,
+            Self::Json => Some((
+                tree_sitter_json::LANGUAGE.into(),
+                tree_sitter_json::HIGHLIGHTS_QUERY,
+            )),
+            Self::Html => Some((
+                tree_sitter_html::LANGUAGE.into(),
+                tree_sitter_html::HIGHLIGHTS_QUERY,
+            )),
+            Self::Xml => Some((
+                tree_sitter_xml::LANGUAGE_XML.into(),
+                tree_sitter_xml::XML_HIGHLIGHT_QUERY,
+            )),
+            Self::Css => Some((
+                tree_sitter_css::LANGUAGE.into(),
+                tree_sitter_css::HIGHLIGHTS_QUERY,
+            )),
+            Self::JavaScript => Some((
+                tree_sitter_javascript::LANGUAGE.into(),
+                tree_sitter_javascript::HIGHLIGHT_QUERY,
+            )),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SyntaxKind {
     Property,
+    Attribute,
     String,
     Number,
     Boolean,
-    Null,
+    Constant,
     Escape,
+    Comment,
+    Keyword,
+    Tag,
+    Function,
+    Type,
+    Variable,
+    Operator,
+    Punctuation,
+    Embedded,
+    TextLiteral,
 }
 
 impl SyntaxKind {
     pub fn theme_name(self) -> &'static str {
         match self {
             Self::Property => "property",
+            Self::Attribute => "attribute",
             Self::String => "string",
             Self::Number => "number",
             Self::Boolean => "boolean",
-            Self::Null => "constant",
+            Self::Constant => "constant",
             Self::Escape => "string.escape",
+            Self::Comment => "comment",
+            Self::Keyword => "keyword",
+            Self::Tag => "tag",
+            Self::Function => "function",
+            Self::Type => "type",
+            Self::Variable => "variable",
+            Self::Operator => "operator",
+            Self::Punctuation => "punctuation",
+            Self::Embedded => "embedded",
+            Self::TextLiteral => "text.literal",
         }
+    }
+
+    fn from_capture(capture: &str) -> Option<Self> {
+        let kind = if capture == "string.special.key" || capture.starts_with("property") {
+            Self::Property
+        } else if capture.starts_with("attribute") {
+            Self::Attribute
+        } else if capture == "boolean" {
+            Self::Boolean
+        } else if capture.starts_with("comment") {
+            Self::Comment
+        } else if capture.starts_with("constant") {
+            Self::Constant
+        } else if capture.starts_with("constructor") || capture.starts_with("function") {
+            Self::Function
+        } else if capture.starts_with("embedded") {
+            Self::Embedded
+        } else if capture == "escape" || capture.starts_with("string.escape") {
+            Self::Escape
+        } else if capture.starts_with("string") {
+            Self::String
+        } else if capture.starts_with("keyword") || capture.starts_with("preproc") {
+            Self::Keyword
+        } else if capture.starts_with("number") {
+            Self::Number
+        } else if capture.starts_with("operator") {
+            Self::Operator
+        } else if capture.starts_with("punctuation") {
+            Self::Punctuation
+        } else if capture.starts_with("tag") {
+            Self::Tag
+        } else if capture.starts_with("type") {
+            Self::Type
+        } else if capture.starts_with("variable") {
+            Self::Variable
+        } else if capture.starts_with("markup") || capture == "text.literal" {
+            Self::TextLiteral
+        } else {
+            return None;
+        };
+        Some(kind)
     }
 }
 
@@ -36,6 +164,8 @@ pub struct SyntaxSpan {
 pub enum FoldKind {
     Object,
     Array,
+    Element,
+    Block,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,35 +219,53 @@ impl DisplayLine {
     }
 }
 
-/// Editable JSON document model.
+/// Editable, tree-sitter-backed document model.
 ///
 /// Source positions always use UTF-8 byte offsets. Tree-sitter, syntax spans, folds,
 /// selections, and display mappings therefore share one coordinate system.
 pub struct EditorDocument {
-    parser: Parser,
+    language: CodeLanguage,
+    parser: Option<Parser>,
+    highlight_query: Option<Query>,
     tree: Option<Tree>,
     text: String,
     line_starts: Vec<usize>,
     folds: Vec<FoldRegion>,
     syntax_spans: Vec<SyntaxSpan>,
+    syntax_spans_by_row: Vec<Vec<SyntaxSpan>>,
     collapsed_starts: HashSet<usize>,
     display_lines: Vec<DisplayLine>,
     max_display_columns: usize,
 }
 
 impl EditorDocument {
+    #[cfg(test)]
     pub fn new(text: impl Into<String>) -> Self {
-        let mut parser = Parser::new();
-        parser
-            .set_language(&tree_sitter_json::LANGUAGE.into())
-            .expect("tree-sitter JSON grammar should load");
+        Self::with_language(text, CodeLanguage::Json)
+    }
+
+    pub fn with_language(text: impl Into<String>, language: CodeLanguage) -> Self {
+        let (parser, highlight_query) = if let Some((grammar, highlights)) = language.grammar() {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&grammar)
+                .expect("bundled tree-sitter grammar should load");
+            let query = Query::new(&grammar, highlights)
+                .expect("bundled tree-sitter highlight query should compile");
+            (Some(parser), Some(query))
+        } else {
+            (None, None)
+        };
         let mut document = Self {
+            language,
             parser,
+            highlight_query,
             tree: None,
             text: text.into(),
             line_starts: vec![0],
             folds: Vec::new(),
             syntax_spans: Vec::new(),
+            syntax_spans_by_row: Vec::new(),
             collapsed_starts: HashSet::new(),
             display_lines: Vec::new(),
             max_display_columns: 0,
@@ -143,8 +291,13 @@ impl EditorDocument {
         &self.folds
     }
 
+    #[cfg(test)]
     pub fn syntax_spans(&self) -> &[SyntaxSpan] {
         &self.syntax_spans
+    }
+
+    pub fn syntax_spans_for_row(&self, row: usize) -> &[SyntaxSpan] {
+        self.syntax_spans_by_row.get(row).map_or(&[], Vec::as_slice)
     }
 
     pub fn display_lines(&self) -> &[DisplayLine] {
@@ -366,21 +519,24 @@ impl EditorDocument {
 
     fn reparse(&mut self, old_tree: Option<&Tree>) {
         self.rebuild_line_starts();
-        self.tree = self.parser.parse(&self.text, old_tree);
+        self.tree = self
+            .parser
+            .as_mut()
+            .and_then(|parser| parser.parse(&self.text, old_tree));
         self.folds.clear();
         self.syntax_spans.clear();
         if let Some(tree) = &self.tree {
-            collect_nodes(
-                tree.root_node(),
-                &self.text,
-                &mut self.folds,
-                &mut self.syntax_spans,
-            );
+            collect_folds(tree.root_node(), &self.text, self.language, &mut self.folds);
+            if let Some(query) = &self.highlight_query {
+                collect_highlights(tree, query, &self.text, &mut self.syntax_spans);
+            }
         }
         self.folds
             .sort_by_key(|fold| (fold.range.start, fold.range.end));
         self.syntax_spans
             .sort_by_key(|span| (span.range.start, span.range.end));
+        self.syntax_spans.dedup();
+        self.rebuild_syntax_rows();
         self.collapsed_starts
             .retain(|start| self.folds.iter().any(|fold| fold.range.start == *start));
         self.rebuild_display_lines();
@@ -395,6 +551,24 @@ impl EditorDocument {
                 .enumerate()
                 .filter_map(|(ix, byte)| (byte == b'\n').then_some(ix + 1)),
         );
+    }
+
+    fn rebuild_syntax_rows(&mut self) {
+        self.syntax_spans_by_row = vec![Vec::new(); self.line_count()];
+        for span in &self.syntax_spans {
+            let start_row = self
+                .line_starts
+                .partition_point(|line_start| *line_start <= span.range.start)
+                .saturating_sub(1);
+            let inclusive_end = span.range.end.saturating_sub(1);
+            let end_row = self
+                .line_starts
+                .partition_point(|line_start| *line_start <= inclusive_end)
+                .saturating_sub(1);
+            for row in start_row..=end_row.min(self.line_count().saturating_sub(1)) {
+                self.syntax_spans_by_row[row].push(span.clone());
+            }
+        }
     }
 
     fn rebuild_display_lines(&mut self) {
@@ -528,22 +702,35 @@ fn append_source(
     }
 }
 
-fn collect_nodes(
+fn collect_folds(
     node: Node<'_>,
     source: &str,
+    language: CodeLanguage,
     folds: &mut Vec<FoldRegion>,
-    syntax_spans: &mut Vec<SyntaxSpan>,
 ) {
-    let kind = node.kind();
-    if matches!(kind, "object" | "array") && node.start_position().row < node.end_position().row {
-        let range = node.byte_range();
-        if range.end > range.start + 1 {
-            let fold_kind = if kind == "object" {
+    if node.start_position().row < node.end_position().row
+        && let Some(fold) = fold_for_node(node, language)
+    {
+        folds.push(fold);
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.end_byte() <= source.len() {
+            collect_folds(child, source, language, folds);
+        }
+    }
+}
+
+fn fold_for_node(node: Node<'_>, language: CodeLanguage) -> Option<FoldRegion> {
+    match language {
+        CodeLanguage::Json if matches!(node.kind(), "object" | "array") => {
+            let kind = if node.kind() == "object" {
                 FoldKind::Object
             } else {
                 FoldKind::Array
             };
-            let child_count = if fold_kind == FoldKind::Object {
+            let child_count = if kind == FoldKind::Object {
                 let mut cursor = node.walk();
                 node.named_children(&mut cursor)
                     .filter(|child| child.kind() == "pair")
@@ -551,64 +738,129 @@ fn collect_nodes(
             } else {
                 node.named_child_count()
             };
-            let noun = match (fold_kind, child_count) {
-                (FoldKind::Object, 1) => "key",
-                (FoldKind::Object, _) => "keys",
-                (FoldKind::Array, 1) => "item",
-                (FoldKind::Array, _) => "items",
-            };
-            folds.push(FoldRegion {
-                range: range.clone(),
-                hidden_range: range.start + 1..range.end - 1,
-                start_row: node.start_position().row,
-                end_row: node.end_position().row,
-                kind: fold_kind,
+            delimited_fold(node, kind, child_count, json_fold_noun(kind, child_count))
+        }
+        CodeLanguage::Html
+            if matches!(node.kind(), "element" | "script_element" | "style_element") =>
+        {
+            element_fold(node, &["start_tag"], &["end_tag"])
+        }
+        CodeLanguage::Xml if node.kind() == "element" => element_fold(node, &["STag"], &["ETag"]),
+        CodeLanguage::Css if node.kind() == "block" => {
+            let child_count = node.named_child_count();
+            delimited_fold(
+                node,
+                FoldKind::Block,
                 child_count,
-                placeholder: format!(" {child_count} {noun} "),
-            });
+                count_noun(child_count, "rule", "rules"),
+            )
         }
-    }
-
-    match kind {
-        "string" => {
-            let is_property = node.parent().is_some_and(|parent| {
-                parent.kind() == "pair"
-                    && parent
-                        .child_by_field_name("key")
-                        .is_some_and(|key| key.byte_range() == node.byte_range())
-            });
-            syntax_spans.push(SyntaxSpan {
-                range: node.byte_range(),
-                kind: if is_property {
-                    SyntaxKind::Property
-                } else {
-                    SyntaxKind::String
-                },
-            });
+        CodeLanguage::JavaScript
+            if matches!(
+                node.kind(),
+                "array" | "object" | "statement_block" | "class_body" | "switch_body"
+            ) =>
+        {
+            let child_count = node.named_child_count();
+            let fold_kind = match node.kind() {
+                "array" => FoldKind::Array,
+                "object" => FoldKind::Object,
+                _ => FoldKind::Block,
+            };
+            let noun = match fold_kind {
+                FoldKind::Object => count_noun(child_count, "property", "properties"),
+                FoldKind::Array => count_noun(child_count, "item", "items"),
+                FoldKind::Block => count_noun(child_count, "statement", "statements"),
+                FoldKind::Element => unreachable!(),
+            };
+            delimited_fold(node, fold_kind, child_count, noun)
         }
-        "number" => syntax_spans.push(SyntaxSpan {
-            range: node.byte_range(),
-            kind: SyntaxKind::Number,
-        }),
-        "true" | "false" => syntax_spans.push(SyntaxSpan {
-            range: node.byte_range(),
-            kind: SyntaxKind::Boolean,
-        }),
-        "null" => syntax_spans.push(SyntaxSpan {
-            range: node.byte_range(),
-            kind: SyntaxKind::Null,
-        }),
-        "escape_sequence" => syntax_spans.push(SyntaxSpan {
-            range: node.byte_range(),
-            kind: SyntaxKind::Escape,
-        }),
-        _ => {}
+        _ => None,
     }
+}
 
+fn delimited_fold(
+    node: Node<'_>,
+    kind: FoldKind,
+    child_count: usize,
+    noun: &'static str,
+) -> Option<FoldRegion> {
+    let range = node.byte_range();
+    (range.end > range.start + 1).then(|| FoldRegion {
+        range: range.clone(),
+        hidden_range: range.start + 1..range.end - 1,
+        start_row: node.start_position().row,
+        end_row: node.end_position().row,
+        kind,
+        child_count,
+        placeholder: format!(" {child_count} {noun} "),
+    })
+}
+
+fn element_fold(node: Node<'_>, start_kinds: &[&str], end_kinds: &[&str]) -> Option<FoldRegion> {
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.end_byte() <= source.len() {
-            collect_nodes(child, source, folds, syntax_spans);
+    let children: Vec<_> = node.named_children(&mut cursor).collect();
+    let start = children
+        .iter()
+        .find(|child| start_kinds.contains(&child.kind()))?;
+    let end = children
+        .iter()
+        .rev()
+        .find(|child| end_kinds.contains(&child.kind()))?;
+    if start.end_byte() >= end.start_byte() {
+        return None;
+    }
+    let child_count = children
+        .iter()
+        .filter(|child| !start_kinds.contains(&child.kind()) && !end_kinds.contains(&child.kind()))
+        .count();
+    Some(FoldRegion {
+        range: node.byte_range(),
+        hidden_range: start.end_byte()..end.start_byte(),
+        start_row: node.start_position().row,
+        end_row: node.end_position().row,
+        kind: FoldKind::Element,
+        child_count,
+        placeholder: format!(
+            " {child_count} {} ",
+            count_noun(child_count, "node", "nodes")
+        ),
+    })
+}
+
+fn json_fold_noun(kind: FoldKind, count: usize) -> &'static str {
+    match kind {
+        FoldKind::Object => count_noun(count, "key", "keys"),
+        FoldKind::Array => count_noun(count, "item", "items"),
+        FoldKind::Element | FoldKind::Block => unreachable!(),
+    }
+}
+
+fn count_noun(count: usize, singular: &'static str, plural: &'static str) -> &'static str {
+    if count == 1 { singular } else { plural }
+}
+
+fn collect_highlights(
+    tree: &Tree,
+    query: &Query,
+    source: &str,
+    syntax_spans: &mut Vec<SyntaxSpan>,
+) {
+    let capture_names = query.capture_names();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
+    while let Some(query_match) = matches.next() {
+        for capture in query_match.captures {
+            let Some(kind) = capture_names
+                .get(capture.index as usize)
+                .and_then(|name| SyntaxKind::from_capture(name))
+            else {
+                continue;
+            };
+            let range = capture.node.byte_range();
+            if range.end <= source.len() && !range.is_empty() {
+                syntax_spans.push(SyntaxSpan { range, kind });
+            }
         }
     }
 }
@@ -629,6 +881,115 @@ mod tests {
     3
   ]
 }"#;
+
+    #[test]
+    fn content_types_select_their_response_grammar() {
+        assert_eq!(
+            CodeLanguage::from_content_type(Some("application/problem+json; charset=utf-8")),
+            CodeLanguage::Json
+        );
+        assert_eq!(
+            CodeLanguage::from_content_type(Some("text/html")),
+            CodeLanguage::Html
+        );
+        assert_eq!(
+            CodeLanguage::from_content_type(Some("application/atom+xml")),
+            CodeLanguage::Xml
+        );
+        assert_eq!(
+            CodeLanguage::from_content_type(Some("text/css")),
+            CodeLanguage::Css
+        );
+        assert_eq!(
+            CodeLanguage::from_content_type(Some("application/javascript")),
+            CodeLanguage::JavaScript
+        );
+        assert_eq!(
+            CodeLanguage::from_content_type(Some("text/plain")),
+            CodeLanguage::PlainText
+        );
+    }
+
+    #[test]
+    fn html_uses_tag_highlights_and_element_folds() {
+        let document = EditorDocument::with_language(
+            "<main class=\"page\">\n  <h1>Hello</h1>\n</main>",
+            CodeLanguage::Html,
+        );
+
+        assert!(
+            document
+                .syntax_spans()
+                .iter()
+                .any(|span| span.kind == SyntaxKind::Tag)
+        );
+        assert!(
+            document
+                .syntax_spans()
+                .iter()
+                .any(|span| span.kind == SyntaxKind::Attribute)
+        );
+        assert!(
+            document
+                .folds()
+                .iter()
+                .any(|fold| fold.kind == FoldKind::Element)
+        );
+    }
+
+    #[test]
+    fn xml_css_and_javascript_use_language_specific_syntax() {
+        let xml = EditorDocument::with_language(
+            "<note>\n  <body>Hello</body>\n</note>",
+            CodeLanguage::Xml,
+        );
+        assert!(
+            xml.syntax_spans()
+                .iter()
+                .any(|span| span.kind == SyntaxKind::Tag)
+        );
+        assert!(
+            xml.folds()
+                .iter()
+                .any(|fold| fold.kind == FoldKind::Element)
+        );
+
+        let css = EditorDocument::with_language(".card {\n  color: red;\n}", CodeLanguage::Css);
+        assert!(
+            css.syntax_spans()
+                .iter()
+                .any(|span| span.kind == SyntaxKind::Property)
+        );
+        assert!(css.folds().iter().any(|fold| fold.kind == FoldKind::Block));
+
+        let javascript = EditorDocument::with_language(
+            "function greet() {\n  return \"hello\";\n}",
+            CodeLanguage::JavaScript,
+        );
+        assert!(
+            javascript
+                .syntax_spans()
+                .iter()
+                .any(|span| span.kind == SyntaxKind::Keyword)
+        );
+        assert!(
+            javascript
+                .folds()
+                .iter()
+                .any(|fold| fold.kind == FoldKind::Block)
+        );
+    }
+
+    #[test]
+    fn plain_text_does_not_create_fake_json_syntax_or_folds() {
+        let document = EditorDocument::with_language(
+            "ordinary text with { braces }\nand [brackets]",
+            CodeLanguage::PlainText,
+        );
+
+        assert!(document.syntax_spans().is_empty());
+        assert!(document.folds().is_empty());
+    }
 
     #[test]
     fn tree_sitter_extracts_json_fold_summaries() {

@@ -8,7 +8,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use super::document::EditorDocument;
+use super::document::{CodeLanguage, EditorDocument};
 
 pub(super) const EDITOR_CONTEXT: &str = "SetuCodeEditor";
 pub(super) const TAB_SIZE: usize = 2;
@@ -199,9 +199,12 @@ pub struct PreparedCodeDocument {
 }
 
 impl CodeEditorState {
-    pub fn prepare(text: impl Into<String>) -> PreparedCodeDocument {
+    pub fn prepare_with_language(
+        text: impl Into<String>,
+        language: CodeLanguage,
+    ) -> PreparedCodeDocument {
         PreparedCodeDocument {
-            document: EditorDocument::new(text),
+            document: EditorDocument::with_language(text, language),
         }
     }
 

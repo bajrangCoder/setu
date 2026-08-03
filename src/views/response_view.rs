@@ -21,7 +21,7 @@ use gpui_component::spinner::Spinner;
 use gpui_component::v_virtual_list;
 
 use crate::components::audio_player::AudioPlayer;
-use crate::components::{CodeEditorState, PreparedCodeDocument, StatusBadge};
+use crate::components::{CodeEditorState, CodeLanguage, PreparedCodeDocument, StatusBadge};
 use crate::entities::{
     ContentCategory, ResponseData, ResponseEntity, ResponseEvent, ResponseState,
     ResponseTextSnapshot,
@@ -49,6 +49,7 @@ pub enum ResponseTab {
 struct ResponseTextKey {
     body_hash: u64,
     category: ContentCategory,
+    language: CodeLanguage,
 }
 
 struct PreparedTextDisplay {
@@ -110,10 +111,12 @@ impl ResponseView {
     fn ensure_body_display(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((key, snapshot)) = self.response.read(cx).data.as_ref().map(|data| {
             let category = data.content_category();
+            let language = CodeLanguage::from_content_type(data.content_type.as_deref());
             (
                 ResponseTextKey {
                     body_hash: data.body_hash(),
                     category,
+                    language,
                 },
                 data.text_snapshot(),
             )
@@ -199,6 +202,7 @@ impl ResponseView {
                 ResponseTextKey {
                     body_hash: data.body_hash(),
                     category: data.content_category(),
+                    language: CodeLanguage::from_content_type(data.content_type.as_deref()),
                 },
                 data.text_snapshot(),
             )
@@ -255,7 +259,7 @@ impl ResponseView {
                     snapshot.raw_body()
                 };
                 let editor_document: PreparedCodeDocument =
-                    CodeEditorState::prepare(content.to_string());
+                    CodeEditorState::prepare_with_language(content.to_string(), key.language);
                 Some((content, editor_document))
             })
             .await;
@@ -1111,6 +1115,7 @@ impl ResponseView {
         let key = ResponseTextKey {
             body_hash: data.body_hash(),
             category: content_type,
+            language: CodeLanguage::from_content_type(data.content_type.as_deref()),
         };
         self.render_prepared_text(
             "body",
@@ -1131,6 +1136,7 @@ impl ResponseView {
         let key = ResponseTextKey {
             body_hash: data.body_hash(),
             category: data.content_category(),
+            language: CodeLanguage::from_content_type(data.content_type.as_deref()),
         };
         self.render_prepared_text(
             "raw",

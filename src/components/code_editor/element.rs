@@ -773,8 +773,10 @@ fn text_runs_for_line(
                 display_range: _,
                 source_range,
             } => {
+                let syntax_spans = document
+                    .syntax_spans_for_row(document.point_for_offset(source_range.start).row);
                 let mut boundaries = vec![source_range.start, source_range.end];
-                for span in document.syntax_spans().iter().filter(|span| {
+                for span in syntax_spans.iter().filter(|span| {
                     span.range.start < source_range.end && span.range.end > source_range.start
                 }) {
                     boundaries.push(span.range.start.max(source_range.start));
@@ -787,7 +789,7 @@ fn text_runs_for_line(
                     if range.is_empty() {
                         continue;
                     }
-                    let syntax = syntax_at(document, range.start);
+                    let syntax = syntax_at(syntax_spans, range.start);
                     let color = syntax
                         .and_then(|kind| highlight_theme.style(kind.theme_name()))
                         .and_then(|style| style.color)
@@ -803,9 +805,8 @@ fn text_runs_for_line(
     runs
 }
 
-fn syntax_at(document: &EditorDocument, offset: usize) -> Option<SyntaxKind> {
-    document
-        .syntax_spans()
+fn syntax_at(syntax_spans: &[super::document::SyntaxSpan], offset: usize) -> Option<SyntaxKind> {
+    syntax_spans
         .iter()
         .filter(|span| span.range.start <= offset && offset < span.range.end)
         .min_by_key(|span| span.range.len())
