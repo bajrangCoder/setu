@@ -225,17 +225,15 @@ async fn execute_request(
     // Get body as bytes first
     let body_bytes = response.bytes().await?;
 
-    Ok(
-        ResponseData::from_bytes(
-            status_code,
-            status_text,
-            response_headers,
-            body_bytes,
-            duration.as_millis() as u64,
-            content_type,
-        )
-        .with_request_meta(request_url, request_headers),
+    Ok(ResponseData::from_bytes(
+        status_code,
+        status_text,
+        response_headers,
+        body_bytes,
+        duration.as_millis() as u64,
+        content_type,
     )
+    .with_request_meta(request_url, request_headers))
 }
 
 impl Default for HttpClient {

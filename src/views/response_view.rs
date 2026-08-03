@@ -1373,9 +1373,7 @@ impl ResponseView {
                         ResponseTab::Body => {
                             self.render_body_tab(theme, data, cx).into_any_element()
                         }
-                        ResponseTab::Raw => {
-                            self.render_raw_tab(theme, data, cx).into_any_element()
-                        }
+                        ResponseTab::Raw => self.render_raw_tab(theme, data, cx).into_any_element(),
                         ResponseTab::Headers => {
                             self.render_headers_tab(theme, data, cx).into_any_element()
                         }
@@ -1750,14 +1748,9 @@ impl ResponseView {
             .w_full();
 
         if !info_rows.is_empty() {
-            content = content.child(self.render_header_section(
-                "info",
-                "Info",
-                None,
-                &info_rows,
-                theme,
-                &mono_font,
-            ));
+            content = content.child(
+                self.render_header_section("info", "Info", None, &info_rows, theme, &mono_font),
+            );
         }
 
         if !request_headers.is_empty() {
