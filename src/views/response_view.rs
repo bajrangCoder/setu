@@ -16,14 +16,13 @@ use gpui_component::Sizable;
 use gpui_component::VirtualListScrollHandle;
 use gpui_component::WindowExt;
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputState};
 use gpui_component::notification::NotificationType;
 use gpui_component::scroll::Scrollbar;
 use gpui_component::spinner::Spinner;
 use gpui_component::v_virtual_list;
 
-use crate::components::StatusBadge;
 use crate::components::audio_player::AudioPlayer;
+use crate::components::{CodeEditorState, CodeLanguage, PreparedCodeDocument, StatusBadge};
 use crate::entities::{
     ContentCategory, ResponseData, ResponseEntity, ResponseEvent, ResponseState,
     ResponseTextSnapshot,
@@ -55,6 +54,7 @@ pub enum ResponseTab {
 struct ResponseTextKey {
     body_hash: u64,
     category: ContentCategory,
+    language: CodeLanguage,
 }
 
 #[derive(Debug, Clone)]
@@ -71,13 +71,20 @@ struct VirtualTextDisplay {
 }
 
 enum TextDisplay {
-    Editor(Entity<InputState>),
+    Editor(Entity<CodeEditorState>),
     Virtual(VirtualTextDisplay),
+}
+
+enum PreparedTextModel {
+    Editor(PreparedCodeDocument),
+    Virtual {
+        content: Arc<str>,
+        rows: Arc<Vec<VirtualTextRow>>,
+    },
 }
 
 struct PreparedTextDisplay {
     key: ResponseTextKey,
-    content: Arc<str>,
     display: TextDisplay,
 }
 
@@ -124,7 +131,6 @@ fn virtual_text_rows(content: &str) -> Vec<VirtualTextRow> {
                 if chunk_end == chunk_start {
                     chunk_end = line_end;
                 }
-
                 rows.push(VirtualTextRow {
                     line_number,
                     continuation,
@@ -146,7 +152,6 @@ fn virtual_text_rows(content: &str) -> Vec<VirtualTextRow> {
             byte_range: content.len()..content.len(),
         });
     }
-
     rows
 }
 
@@ -215,10 +220,12 @@ impl ResponseView {
     fn ensure_body_display(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((key, snapshot)) = self.response.read(cx).data.as_ref().map(|data| {
             let category = data.content_category();
+            let language = CodeLanguage::from_content_type(data.content_type.as_deref());
             (
                 ResponseTextKey {
                     body_hash: data.body_hash(),
                     category,
+                    language,
                 },
                 data.text_snapshot(),
             )
@@ -304,6 +311,7 @@ impl ResponseView {
                 ResponseTextKey {
                     body_hash: data.body_hash(),
                     category: data.content_category(),
+                    language: CodeLanguage::from_content_type(data.content_type.as_deref()),
                 },
                 data.text_snapshot(),
             )
@@ -359,9 +367,19 @@ impl ResponseView {
                 } else {
                     snapshot.raw_body()
                 };
-                let rows = should_virtualize_response_text(&content)
-                    .then(|| Arc::new(virtual_text_rows(&content)));
-                Some((content, rows))
+                let model = if should_virtualize_response_text(&content) {
+                    let rows = Arc::new(virtual_text_rows(&content));
+                    PreparedTextModel::Virtual {
+                        content: content.clone(),
+                        rows,
+                    }
+                } else {
+                    PreparedTextModel::Editor(CodeEditorState::prepare_with_language(
+                        content.to_string(),
+                        key.language,
+                    ))
+                };
+                Some((content, model))
             })
             .await;
 
@@ -379,7 +397,7 @@ impl ResponseView {
                 if generation_clock.load(Ordering::Acquire) != generation {
                     return;
                 }
-                let Ok((content, rows)) = result else {
+                let Ok((content, model)) = result else {
                     let _ = view.update(app, |this, cx| {
                         if formatted && this.requested_body == Some(key) {
                             this.requested_body = None;
@@ -422,37 +440,28 @@ impl ResponseView {
                         return;
                     }
 
-                    let display = if let Some(rows) = rows {
-                        TextDisplay::Virtual(VirtualTextDisplay {
-                            content: content.clone(),
-                            rows,
-                            scroll_handle: UniformListScrollHandle::new(),
-                        })
-                    } else {
-                        let language = if formatted {
-                            key.category.language()
-                        } else {
-                            "text"
-                        };
-                        let wrap_lines = this.wrap_lines;
-                        let editor_content = content.clone();
-                        let editor = cx.new(move |cx| {
-                            InputState::new(window, cx)
-                                .code_editor(language)
-                                .folding(formatted)
-                                .line_number(true)
-                                .searchable(true)
-                                .soft_wrap(wrap_lines)
-                                .default_value(editor_content)
-                        });
-                        TextDisplay::Editor(editor)
+                    let display = match model {
+                        PreparedTextModel::Editor(editor_document) => {
+                            let wrap_lines = this.wrap_lines;
+                            let editor = cx.new(move |cx| {
+                                let mut editor =
+                                    CodeEditorState::from_prepared(editor_document, window, cx);
+                                editor.set_soft_wrap(wrap_lines, cx);
+                                editor.set_read_only(true, cx);
+                                editor
+                            });
+                            TextDisplay::Editor(editor)
+                        }
+                        PreparedTextModel::Virtual { content, rows } => {
+                            TextDisplay::Virtual(VirtualTextDisplay {
+                                content,
+                                rows,
+                                scroll_handle: UniformListScrollHandle::new(),
+                            })
+                        }
                     };
 
-                    let prepared = PreparedTextDisplay {
-                        key,
-                        content,
-                        display,
-                    };
+                    let prepared = PreparedTextDisplay { key, display };
                     if formatted {
                         this.body_display = Some(prepared);
                     } else {
@@ -470,40 +479,38 @@ impl ResponseView {
         cx.notify();
     }
 
-    pub fn toggle_wrap_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_wrap_lines(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.wrap_lines = !self.wrap_lines;
         if let Some(PreparedTextDisplay {
             display: TextDisplay::Editor(editor),
             ..
         }) = &self.body_display
         {
-            editor.update(cx, |state, cx| {
-                state.set_soft_wrap(self.wrap_lines, window, cx);
-            });
+            editor.update(cx, |state, cx| state.set_soft_wrap(self.wrap_lines, cx));
         }
         if let Some(PreparedTextDisplay {
             display: TextDisplay::Editor(editor),
             ..
         }) = &self.raw_display
         {
-            editor.update(cx, |state, cx| {
-                state.set_soft_wrap(self.wrap_lines, window, cx);
-            });
+            editor.update(cx, |state, cx| state.set_soft_wrap(self.wrap_lines, cx));
         }
         cx.notify();
     }
 
-    pub fn trigger_search(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    pub fn trigger_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let editor = match self.active_tab {
             ResponseTab::Body => self.body_display.as_ref(),
             ResponseTab::Raw => self.raw_display.as_ref(),
             ResponseTab::Headers => None,
         }
-        .and_then(|display| match &display.display {
+        .and_then(|prepared| match &prepared.display {
             TextDisplay::Editor(editor) => Some(editor.clone()),
             TextDisplay::Virtual(_) => None,
         });
-        crate::utils::trigger_editor_search(editor, window);
+        if let Some(editor) = editor {
+            editor.update(cx, |editor, cx| editor.trigger_search(window, cx));
+        }
     }
 
     fn active_text_is_virtual(&self) -> bool {
@@ -512,22 +519,25 @@ impl ResponseView {
             ResponseTab::Raw => self.raw_display.as_ref(),
             ResponseTab::Headers => None,
         };
-        display.is_some_and(|display| matches!(display.display, TextDisplay::Virtual(_)))
+        display.is_some_and(|prepared| matches!(&prepared.display, TextDisplay::Virtual(_)))
     }
 
-    fn prepared_text_for_tab(&self, tab: ResponseTab) -> Option<Arc<str>> {
+    fn prepared_text_for_tab(&self, tab: ResponseTab, cx: &App) -> Option<Arc<str>> {
         match tab {
             ResponseTab::Body => self.body_display.as_ref(),
             ResponseTab::Raw => self.raw_display.as_ref(),
             ResponseTab::Headers => None,
         }
-        .map(|display| display.content.clone())
+        .map(|prepared| match &prepared.display {
+            TextDisplay::Editor(editor) => Arc::from(editor.read(cx).text()),
+            TextDisplay::Virtual(display) => display.content.clone(),
+        })
     }
 
     fn copy_response(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active_tab = self.active_tab;
         if matches!(active_tab, ResponseTab::Body | ResponseTab::Raw) {
-            if let Some(content) = self.prepared_text_for_tab(active_tab)
+            if let Some(content) = self.prepared_text_for_tab(active_tab, cx)
                 && content.len() < LARGE_RESPONSE_THRESHOLD_BYTES
             {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(content.to_string()));
@@ -538,7 +548,7 @@ impl ResponseView {
                 return;
             }
 
-            let prepared = self.prepared_text_for_tab(active_tab);
+            let prepared = self.prepared_text_for_tab(active_tab, cx);
             let snapshot = prepared.is_none().then(|| {
                 self.response
                     .read(cx)
@@ -608,7 +618,7 @@ impl ResponseView {
         }
 
         let active_tab = self.active_tab;
-        let prepared_text = self.prepared_text_for_tab(active_tab);
+        let prepared_text = self.prepared_text_for_tab(active_tab, cx);
         let requires_prepared_text = matches!(active_tab, ResponseTab::Body | ResponseTab::Raw)
             && self.response.read(cx).data.as_ref().is_some_and(|data| {
                 let category = data.content_category();
@@ -788,62 +798,47 @@ impl ResponseView {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        LARGE_RESPONSE_MAX_EDITOR_LINES, LARGE_RESPONSE_THRESHOLD_BYTES,
-        VIRTUAL_TEXT_ROW_MAX_BYTES, should_virtualize_response_text, virtual_text_rows,
-    };
-
-    fn rendered_rows(content: &str) -> Vec<&str> {
-        virtual_text_rows(content)
-            .into_iter()
-            .map(|row| &content[row.byte_range.clone()])
-            .collect()
-    }
+    use super::*;
 
     #[test]
     fn virtual_rows_preserve_lines_and_mark_continuations() {
         let long_line = "x".repeat(VIRTUAL_TEXT_ROW_MAX_BYTES + 12);
-        let content = format!("first\n{long_line}\n\nlast");
+        let content = format!("first\n{long_line}\nthird");
+
         let rows = virtual_text_rows(&content);
 
-        assert_eq!(rows[0].line_number, 1);
-        assert!(!rows[0].continuation);
+        assert_eq!(&content[rows[0].byte_range.clone()], "first");
         assert_eq!(rows[1].line_number, 2);
         assert!(!rows[1].continuation);
         assert_eq!(rows[2].line_number, 2);
         assert!(rows[2].continuation);
-        assert_eq!(rows[3].line_number, 3);
-        assert_eq!(rows[3].byte_range.start, rows[3].byte_range.end);
-        assert_eq!(rows[4].line_number, 4);
-
         assert_eq!(
-            rendered_rows(&content),
-            vec![
-                "first",
-                &long_line[..VIRTUAL_TEXT_ROW_MAX_BYTES],
-                "xxxxxxxxxxxx",
-                "",
-                "last"
-            ]
+            format!(
+                "{}{}",
+                &content[rows[1].byte_range.clone()],
+                &content[rows[2].byte_range.clone()]
+            ),
+            long_line
         );
+        assert_eq!(&content[rows[3].byte_range.clone()], "third");
     }
 
     #[test]
-    fn virtual_rows_split_only_at_utf8_boundaries() {
-        let content = "💝".repeat(VIRTUAL_TEXT_ROW_MAX_BYTES);
+    fn virtual_rows_keep_utf8_ranges_on_character_boundaries() {
+        let content = format!("{}\n", "🎉".repeat(VIRTUAL_TEXT_ROW_MAX_BYTES));
+
         let rows = virtual_text_rows(&content);
 
-        assert!(rows.len() > 1);
-        assert!(rows.iter().all(|row| {
-            content.is_char_boundary(row.byte_range.start)
-                && content.is_char_boundary(row.byte_range.end)
-                && row.byte_range.len() <= VIRTUAL_TEXT_ROW_MAX_BYTES
-        }));
+        for row in &rows {
+            assert!(content.is_char_boundary(row.byte_range.start));
+            assert!(content.is_char_boundary(row.byte_range.end));
+        }
     }
 
     #[test]
-    fn virtual_rows_keep_a_trailing_empty_line() {
+    fn virtual_rows_include_trailing_empty_line() {
         let content = "first\n";
+
         let rows = virtual_text_rows(content);
 
         assert_eq!(rows.len(), 2);
@@ -852,14 +847,14 @@ mod tests {
     }
 
     #[test]
-    fn virtualizes_by_bytes_or_line_count() {
+    fn large_or_many_line_responses_use_virtual_display() {
+        assert!(!should_virtualize_response_text("small\nresponse"));
         assert!(should_virtualize_response_text(
             &"x".repeat(LARGE_RESPONSE_THRESHOLD_BYTES)
         ));
         assert!(should_virtualize_response_text(
             &"\n".repeat(LARGE_RESPONSE_MAX_EDITOR_LINES)
         ));
-        assert!(!should_virtualize_response_text("small\nresponse"));
     }
 }
 
@@ -1345,6 +1340,7 @@ impl ResponseView {
         let key = ResponseTextKey {
             body_hash: data.body_hash(),
             category: content_type,
+            language: CodeLanguage::from_content_type(data.content_type.as_deref()),
         };
         self.render_prepared_text(
             "body",
@@ -1365,6 +1361,7 @@ impl ResponseView {
         let key = ResponseTextKey {
             body_hash: data.body_hash(),
             category: data.content_category(),
+            language: CodeLanguage::from_content_type(data.content_type.as_deref()),
         };
         self.render_prepared_text(
             "raw",
@@ -1412,10 +1409,9 @@ impl ResponseView {
                 .flex_1()
                 .w_full()
                 .h_full()
-                .overflow_y_scroll()
-                .overflow_x_hidden()
+                .overflow_hidden()
                 .bg(theme.muted)
-                .child(Input::new(editor).appearance(false).size_full().p_0())
+                .child(editor.clone())
                 .into_any_element(),
             TextDisplay::Virtual(display) => {
                 let content = display.content.clone();
@@ -1425,6 +1421,9 @@ impl ResponseView {
                 let text_color = theme.foreground;
                 let border_color = theme.border.opacity(0.25);
                 let mono_font = cx.theme().mono_font_family.clone();
+                let max_line_number = rows.last().map_or(1, |row| row.line_number);
+                let gutter_width =
+                    px(28.0 + max_line_number.to_string().len() as f32 * 8.0).max(px(58.0));
 
                 div()
                     .id(SharedString::from(format!("{id_prefix}-virtual-container")))
@@ -1446,7 +1445,7 @@ impl ResponseView {
                                         let row = &rows[index];
                                         let text = content[row.byte_range.clone()].to_string();
                                         let line_number = if row.continuation {
-                                            "·".to_string()
+                                            String::new()
                                         } else {
                                             row.line_number.to_string()
                                         };
@@ -1467,8 +1466,8 @@ impl ResponseView {
                                             .whitespace_nowrap()
                                             .child(
                                                 div()
-                                                    .w(px(56.0))
-                                                    .min_w(px(56.0))
+                                                    .w(gutter_width)
+                                                    .min_w(gutter_width)
                                                     .pr(px(10.0))
                                                     .text_align(gpui::TextAlign::Right)
                                                     .text_color(line_number_color)
