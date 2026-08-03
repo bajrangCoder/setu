@@ -1,5 +1,4 @@
 use std::ops::Range;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -9,17 +8,15 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable, Image, ImageFormat,
     IntoElement, ListHorizontalSizingBehavior, PathPromptOptions, Pixels, Render, SharedString,
-    Size, Styled, UniformListScrollHandle, Window, div, img, px, size, uniform_list,
+    Styled, UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
 use gpui_component::Selectable;
 use gpui_component::Sizable;
-use gpui_component::VirtualListScrollHandle;
 use gpui_component::WindowExt;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::notification::NotificationType;
 use gpui_component::scroll::Scrollbar;
 use gpui_component::spinner::Spinner;
-use gpui_component::v_virtual_list;
 
 use crate::components::audio_player::AudioPlayer;
 use crate::components::{CodeEditorState, CodeLanguage, PreparedCodeDocument, StatusBadge};
@@ -37,6 +34,115 @@ const VIRTUAL_TEXT_ROW_MAX_BYTES: usize = 384;
 const VIRTUAL_TEXT_ROW_HEIGHT: Pixels = px(22.0);
 const VIRTUAL_TEXT_ROW_WIDTH: Pixels = px(8192.0);
 const LARGE_RESPONSE_DEBOUNCE: Duration = Duration::from_millis(16);
+
+/// Visual grouping for response headers
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderCategory {
+    General,
+    Cache,
+    Cors,
+    Security,
+    Other,
+}
+
+impl HeaderCategory {
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Cache => "Cache",
+            Self::Cors => "CORS",
+            Self::Security => "Security",
+            Self::Other => "Other",
+        }
+    }
+
+    fn all() -> [Self; 5] {
+        [
+            Self::General,
+            Self::Cache,
+            Self::Cors,
+            Self::Security,
+            Self::Other,
+        ]
+    }
+}
+
+fn classify_header(name: &str) -> HeaderCategory {
+    let n = name.to_ascii_lowercase();
+
+    if n.starts_with("access-control-") {
+        return HeaderCategory::Cors;
+    }
+
+    if matches!(
+        n.as_str(),
+        "cache-control"
+            | "etag"
+            | "age"
+            | "expires"
+            | "last-modified"
+            | "vary"
+            | "pragma"
+            | "cf-cache-status"
+            | "cache-status"
+    ) || n.contains("cache")
+    {
+        return HeaderCategory::Cache;
+    }
+
+    if matches!(
+        n.as_str(),
+        "strict-transport-security"
+            | "content-security-policy"
+            | "content-security-policy-report-only"
+            | "x-frame-options"
+            | "x-content-type-options"
+            | "x-xss-protection"
+            | "permissions-policy"
+            | "referrer-policy"
+            | "cross-origin-opener-policy"
+            | "cross-origin-resource-policy"
+            | "cross-origin-embedder-policy"
+    ) {
+        return HeaderCategory::Security;
+    }
+
+    if matches!(
+        n.as_str(),
+        "content-type"
+            | "content-length"
+            | "content-encoding"
+            | "content-language"
+            | "content-disposition"
+            | "content-range"
+            | "accept-ranges"
+            | "connection"
+            | "date"
+            | "server"
+            | "transfer-encoding"
+            | "keep-alive"
+            | "trailer"
+            | "upgrade"
+            | "via"
+            | "warning"
+            | "allow"
+            | "location"
+            | "retry-after"
+            | "link"
+            | "alt-svc"
+    ) {
+        return HeaderCategory::General;
+    }
+
+    HeaderCategory::Other
+}
+
+fn header_value_ci(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
+}
 
 /// Active tab in the response panel
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -177,8 +283,6 @@ pub struct ResponseView {
     body_generation: Arc<AtomicU64>,
     raw_generation: Arc<AtomicU64>,
     focus_handle: FocusHandle,
-    /// Virtual list scroll handle for headers tab
-    headers_scroll_handle: VirtualListScrollHandle,
     /// Whether to wrap lines in the editor
     wrap_lines: bool,
     audio_player: Option<Entity<AudioPlayer>>,
@@ -210,7 +314,6 @@ impl ResponseView {
             body_generation: Arc::new(AtomicU64::new(0)),
             raw_generation: Arc::new(AtomicU64::new(0)),
             focus_handle: cx.focus_handle(),
-            headers_scroll_handle: VirtualListScrollHandle::new(),
             wrap_lines: true,
             audio_player: None,
             decoded_image: None,
@@ -588,7 +691,17 @@ impl ResponseView {
         }
 
         let content = self.response.read(cx).data.as_ref().map(|data| {
-            let headers_json: Vec<serde_json::Value> = data
+            let request_headers: Vec<serde_json::Value> = data
+                .request_headers
+                .iter()
+                .map(|(key, value)| {
+                    serde_json::json!({
+                        "key": key,
+                        "value": value
+                    })
+                })
+                .collect();
+            let response_headers: Vec<serde_json::Value> = data
                 .headers
                 .iter()
                 .map(|(key, value)| {
@@ -598,7 +711,11 @@ impl ResponseView {
                     })
                 })
                 .collect();
-            serde_json::to_string(&headers_json).unwrap_or_else(|_| "[]".to_string())
+            serde_json::to_string(&serde_json::json!({
+                "request": request_headers,
+                "response": response_headers,
+            }))
+            .unwrap_or_else(|_| "{}".to_string())
         });
 
         if let Some(content) = content {
@@ -643,7 +760,17 @@ impl ResponseView {
 
             let save_content = match active_tab {
                 ResponseTab::Headers => {
-                    let headers_json: Vec<serde_json::Value> = data
+                    let request_headers: Vec<serde_json::Value> = data
+                        .request_headers
+                        .iter()
+                        .map(|(k, v)| {
+                            serde_json::json!({
+                                "key": k,
+                                "value": v
+                            })
+                        })
+                        .collect();
+                    let response_headers: Vec<serde_json::Value> = data
                         .headers
                         .iter()
                         .map(|(k, v)| {
@@ -654,8 +781,11 @@ impl ResponseView {
                         })
                         .collect();
                     SaveContent::Text(
-                        serde_json::to_string_pretty(&headers_json)
-                            .unwrap_or_else(|_| "[]".to_string()),
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "request": request_headers,
+                            "response": response_headers,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_string()),
                     )
                 }
                 _ if is_binary && !data.body_bytes().is_empty() => {
@@ -1103,15 +1233,17 @@ impl ResponseView {
         let this_wrap = cx.entity().clone();
         let this_search = cx.entity().clone();
 
+        let header_count = data.headers.len() + data.request_headers.len();
         let tab_label = match self.active_tab {
-            ResponseTab::Body => "Response Body",
-            ResponseTab::Raw => "Raw Response",
-            ResponseTab::Headers => "Headers List",
+            ResponseTab::Body => "Response Body".to_string(),
+            ResponseTab::Raw => "Raw Response".to_string(),
+            ResponseTab::Headers => "Headers".to_string(),
         };
 
         let wrap_lines = self.wrap_lines;
         let large_response_mode = self.active_text_is_virtual();
         let show_editor_tools = self.active_tab != ResponseTab::Headers && !large_response_mode;
+        let show_header_count = self.active_tab == ResponseTab::Headers && header_count > 0;
 
         div()
             .id("response-tab-content")
@@ -1141,6 +1273,19 @@ impl ResponseView {
                             .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(tab_label)
+                            .when(show_header_count, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(theme.muted)
+                                        .text_color(theme.muted_foreground)
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(format!("{header_count}")),
+                                )
+                            })
                             .when(large_response_mode, |el| {
                                 el.child(
                                     div()
@@ -1215,11 +1360,27 @@ impl ResponseView {
                             ),
                     ),
             )
-            .child(match self.active_tab {
-                ResponseTab::Body => self.render_body_tab(theme, data, cx).into_any_element(),
-                ResponseTab::Raw => self.render_raw_tab(theme, data, cx).into_any_element(),
-                ResponseTab::Headers => self.render_headers_tab(theme, data, cx).into_any_element(),
-            })
+            .child(
+                div()
+                    .id("response-tab-body")
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(match self.active_tab {
+                        ResponseTab::Body => {
+                            self.render_body_tab(theme, data, cx).into_any_element()
+                        }
+                        ResponseTab::Raw => {
+                            self.render_raw_tab(theme, data, cx).into_any_element()
+                        }
+                        ResponseTab::Headers => {
+                            self.render_headers_tab(theme, data, cx).into_any_element()
+                        }
+                    }),
+            )
             .into_any_element()
     }
 
@@ -1515,15 +1676,21 @@ impl ResponseView {
         data: &ResponseData,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        // Convert HashMap to Vec for indexing
-        let headers: Vec<(String, String)> = data
+        let mut response_headers: Vec<(String, String)> = data
             .headers
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let header_count = headers.len();
+        response_headers.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
 
-        if header_count == 0 {
+        let mut request_headers: Vec<(String, String)> = data
+            .request_headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        request_headers.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+
+        if response_headers.is_empty() && request_headers.is_empty() {
             return div()
                 .flex()
                 .flex_col()
@@ -1537,147 +1704,269 @@ impl ResponseView {
                 .into_any_element();
         }
 
-        // Fixed row height for consistent virtual list
-        let row_height = px(40.0);
-        let item_sizes: Rc<Vec<Size<Pixels>>> = Rc::new(
-            (0..header_count)
-                .map(|_| size(px(600.0), row_height))
-                .collect(),
-        );
+        let mono_font = cx.theme().mono_font_family.clone();
 
-        let bg_primary = theme.secondary;
-        let bg_alternate = theme.muted;
-        let border_color = theme.border.opacity(0.3);
-        let key_color = theme.secondary_foreground;
-        let value_color = theme.foreground;
+        // Useful summary fields for the top Info card
+        let mut info_rows: Vec<(String, String)> = Vec::new();
+        if !data.request_url.is_empty() {
+            info_rows.push(("Request URL".into(), data.request_url.clone()));
+        }
+        let content_type = data
+            .content_type
+            .clone()
+            .or_else(|| header_value_ci(&response_headers, "content-type"));
+        if let Some(ct) = content_type {
+            info_rows.push(("Content-Type".into(), ct));
+        }
+        info_rows.push(("Size".into(), data.formatted_size()));
+        if let Some(server) = header_value_ci(&response_headers, "server") {
+            info_rows.push(("Server".into(), server));
+        }
+        if let Some(date) = header_value_ci(&response_headers, "date") {
+            info_rows.push(("Date".into(), date));
+        }
+        if let Some(cache) = header_value_ci(&response_headers, "cache-control") {
+            info_rows.push(("Cache".into(), cache));
+        }
 
-        div()
-            .id("headers-virtual-container")
-            .relative()
+        // Bucket response headers into categories
+        let mut groups: Vec<(HeaderCategory, Vec<(String, String)>)> = HeaderCategory::all()
+            .into_iter()
+            .map(|cat| (cat, Vec::new()))
+            .collect();
+        for (key, value) in response_headers {
+            let cat = classify_header(&key);
+            if let Some((_, bucket)) = groups.iter_mut().find(|(c, _)| *c == cat) {
+                bucket.push((key, value));
+            }
+        }
+
+        let mut content = div()
+            .id("headers-scroll-content")
             .flex()
             .flex_col()
+            .gap(px(10.0))
+            .p(px(12.0))
+            .w_full();
+
+        if !info_rows.is_empty() {
+            content = content.child(self.render_header_section(
+                "info",
+                "Info",
+                None,
+                &info_rows,
+                theme,
+                &mono_font,
+            ));
+        }
+
+        if !request_headers.is_empty() {
+            let count = request_headers.len();
+            content = content.child(self.render_header_section(
+                "request",
+                "Request Headers",
+                Some(count),
+                &request_headers,
+                theme,
+                &mono_font,
+            ));
+        }
+
+        for (category, rows) in groups {
+            if rows.is_empty() {
+                continue;
+            }
+            let count = rows.len();
+            // Prefix response groups so they read as response-side categories
+            let title = match category {
+                HeaderCategory::General => "Response · General",
+                HeaderCategory::Cache => "Response · Cache",
+                HeaderCategory::Cors => "Response · CORS",
+                HeaderCategory::Security => "Response · Security",
+                HeaderCategory::Other => "Response · Other",
+            };
+            content = content.child(self.render_header_section(
+                &format!("response-{}", category.label().to_ascii_lowercase()),
+                title,
+                Some(count),
+                &rows,
+                theme,
+                &mono_font,
+            ));
+        }
+
+        // Absolute fill so the scroll region is height-constrained inside flex layouts
+        div()
+            .id("headers-container")
+            .relative()
             .flex_1()
             .w_full()
+            .h_full()
             .overflow_hidden()
-            .bg(theme.muted)
-            .child(
-                v_virtual_list(
-                    cx.entity().clone(),
-                    "response-headers-list",
-                    item_sizes.clone(),
-                    move |_view, visible_range, _window, _cx| {
-                        let headers = headers.clone();
-                        visible_range
-                            .map(|idx| {
-                                let (key, value) = &headers[idx];
-                                let value_for_copy = value.clone();
-                                let bg_color = if idx % 2 == 0 {
-                                    bg_primary
-                                } else {
-                                    bg_alternate
-                                };
-
-                                div()
-                                    .id(ElementId::from(SharedString::from(format!(
-                                        "header-row-{}",
-                                        idx
-                                    ))))
-                                    .group("header-row")
-                                    .w_full()
-                                    .h(row_height)
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .px(px(16.0))
-                                    .bg(bg_color)
-                                    .border_b_1()
-                                    .border_color(border_color)
-                                    // Key column
-                                    .child(
-                                        div()
-                                            .w(px(180.0))
-                                            .min_w(px(180.0))
-                                            .pr(px(12.0))
-                                            .text_color(key_color)
-                                            .text_size(px(12.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .child(key.clone()),
-                                    )
-                                    // Value column with copy button
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_color(value_color)
-                                                    .text_size(px(12.0))
-                                                    .overflow_hidden()
-                                                    .text_ellipsis()
-                                                    .child(value.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "copy-btn-wrapper-{}",
-                                                        idx
-                                                    )))
-                                                    .invisible()
-                                                    .group_hover("header-row", |s| s.visible())
-                                                    .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "copy-header-{}",
-                                                            idx
-                                                        )))
-                                                        .icon(
-                                                            Icon::new(IconName::Copy)
-                                                                .size(px(14.0)),
-                                                        )
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .rounded(px(4.0))
-                                                        .cursor_pointer()
-                                                        .tooltip("Copy value")
-                                                        .on_click(move |_event, window, cx| {
-                                                            cx.write_to_clipboard(
-                                                                gpui::ClipboardItem::new_string(
-                                                                    value_for_copy.clone(),
-                                                                ),
-                                                            );
-                                                            window.push_notification(
-                                                                (
-                                                                    NotificationType::Success,
-                                                                    "Copied to clipboard",
-                                                                ),
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    ),
-                                            ),
-                                    )
-                            })
-                            .collect()
-                    },
-                )
-                .flex_1()
-                .track_scroll(&self.headers_scroll_handle),
-            )
-            // Scrollbar overlay
+            .bg(theme.background)
             .child(
                 div()
+                    .id("headers-scroll")
                     .absolute()
                     .top_0()
+                    .left_0()
                     .right_0()
                     .bottom_0()
-                    .w(px(8.0))
-                    .child(Scrollbar::vertical(&self.headers_scroll_handle)),
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .child(content),
             )
             .into_any_element()
+    }
+
+    fn render_header_section(
+        &self,
+        id: &str,
+        title: &str,
+        count: Option<usize>,
+        rows: &[(String, String)],
+        theme: &gpui_component::theme::ThemeColor,
+        mono_font: &SharedString,
+    ) -> impl IntoElement {
+        let card_border = theme.border.opacity(0.65);
+        let badge_bg = theme.muted;
+        let muted = theme.muted_foreground;
+        let title_color = theme.foreground;
+        // All keys use teal for a consistent look across Info / Request / Response
+        let key_color = theme.primary;
+        let value_color = theme.foreground;
+        let divider = theme.border.opacity(0.4);
+        let hover_bg = theme.secondary.opacity(0.55);
+
+        let mut section = div()
+            .id(SharedString::from(format!("header-section-{id}")))
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded(px(8.0))
+            .border_1()
+            .border_dashed()
+            .border_color(card_border)
+            .bg(theme.secondary.opacity(0.35))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .pt(px(10.0))
+                    .pb(px(6.0))
+                    .child(
+                        div()
+                            .text_color(title_color)
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(title.to_string()),
+                    )
+                    .when_some(count, |el, n| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(badge_bg)
+                                .text_color(muted)
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(format!("{n}")),
+                        )
+                    }),
+            );
+
+        let total = rows.len();
+        for (idx, (key, value)) in rows.iter().enumerate() {
+            let is_last = idx + 1 == total;
+            let value_for_copy = value.clone();
+            let row_id = format!("header-row-{id}-{idx}");
+            let copy_id = format!("copy-header-{id}-{idx}");
+            let group_name = format!("header-row-{id}-{idx}");
+
+            section = section.child(
+                div()
+                    .id(SharedString::from(row_id))
+                    .group(SharedString::from(group_name.clone()))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .gap(px(16.0))
+                    .when(!is_last, |el| el.border_b_1().border_color(divider))
+                    .hover(move |s| s.bg(hover_bg))
+                    // Key — teal, wraps if needed
+                    .child(
+                        div()
+                            .w(px(160.0))
+                            .min_w(px(120.0))
+                            .max_w(px(220.0))
+                            .pt(px(1.0))
+                            .font_family(mono_font.clone())
+                            .text_color(key_color)
+                            .text_size(px(12.0))
+                            .whitespace_normal()
+                            .child(key.clone()),
+                    )
+                    // Value — full text, multiline wrap (no truncation)
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(mono_font.clone())
+                                    .text_color(value_color)
+                                    .text_size(px(12.0))
+                                    .whitespace_normal()
+                                    .child(value.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{copy_id}-wrap")))
+                                    .flex_shrink_0()
+                                    .invisible()
+                                    .group_hover(SharedString::from(group_name), |s| s.visible())
+                                    .child(
+                                        Button::new(SharedString::from(copy_id))
+                                            .icon(Icon::new(IconName::Copy).size(px(13.0)))
+                                            .ghost()
+                                            .xsmall()
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .tooltip("Copy value")
+                                            .on_click(move |_event, window, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        value_for_copy.clone(),
+                                                    ),
+                                                );
+                                                window.push_notification(
+                                                    (
+                                                        NotificationType::Success,
+                                                        "Copied to clipboard",
+                                                    ),
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+
+        // Bottom padding so last row isn't flush against the card edge
+        section.child(div().h(px(4.0)))
     }
 }

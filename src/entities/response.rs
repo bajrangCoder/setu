@@ -123,7 +123,14 @@ pub struct ResponsePayload {
 pub struct ResponseData {
     pub status_code: u16,
     pub status_text: String,
+    /// Response headers received from the server
     pub headers: HashMap<String, String>,
+    /// Headers that were actually sent with the request (incl. defaults like User-Agent)
+    #[serde(default)]
+    pub request_headers: HashMap<String, String>,
+    /// Final request URL after scheme normalization
+    #[serde(default)]
+    pub request_url: String,
     #[serde(flatten)]
     pub payload: ResponsePayload,
     pub body_size_bytes: usize,
@@ -200,6 +207,8 @@ impl Default for ResponseData {
             status_code: 0,
             status_text: String::new(),
             headers: HashMap::new(),
+            request_headers: HashMap::new(),
+            request_url: String::new(),
             payload: ResponsePayload::default(),
             body_size_bytes: 0,
             duration_ms: 0,
@@ -299,6 +308,8 @@ impl ResponseData {
             status_code,
             status_text,
             headers,
+            request_headers: HashMap::new(),
+            request_url: String::new(),
             payload: ResponsePayload {
                 body: Arc::from(body),
                 body_bytes: Bytes::from(body_bytes),
@@ -336,6 +347,8 @@ impl ResponseData {
             status_code,
             status_text,
             headers,
+            request_headers: HashMap::new(),
+            request_url: String::new(),
             payload: ResponsePayload {
                 body: Arc::from(body),
                 body_bytes: stored_body_bytes,
@@ -347,6 +360,16 @@ impl ResponseData {
         };
         response.compact_storage();
         response
+    }
+
+    pub fn with_request_meta(
+        mut self,
+        url: impl Into<String>,
+        request_headers: HashMap<String, String>,
+    ) -> Self {
+        self.request_url = url.into();
+        self.request_headers = request_headers;
+        self
     }
 
     /// Compute hash for content change detection

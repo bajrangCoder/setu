@@ -693,7 +693,28 @@ impl MainView {
 
         let response = cx.new(|cx| {
             let mut resp = ResponseEntity::new();
-            if let Some(resp_data) = response_data {
+            if let Some(mut resp_data) = response_data {
+                // Backfill request meta for older history entries
+                if resp_data.request_headers.is_empty() {
+                    resp_data.request_headers = request_data
+                        .headers
+                        .iter()
+                        .filter(|h| h.enabled)
+                        .map(|h| (h.key.to_ascii_lowercase(), h.value.clone()))
+                        .collect();
+                    if !resp_data
+                        .request_headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("user-agent"))
+                    {
+                        resp_data
+                            .request_headers
+                            .insert("user-agent".into(), "Setu/0.1.0".into());
+                    }
+                }
+                if resp_data.request_url.is_empty() {
+                    resp_data.request_url = request_data.url.clone();
+                }
                 resp.set_response(resp_data, cx);
             }
             resp
