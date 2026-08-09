@@ -18,6 +18,9 @@ pub mod protocol_selector;
 pub mod status_badge;
 pub mod tab_bar;
 pub mod url_bar;
+pub mod websocket_composer;
+pub mod websocket_message_list;
+pub mod websocket_status;
 
 pub use app_sidebar::*;
 pub use auth_editor::*;
@@ -37,3 +40,6 @@ pub use protocol_selector::*;
 pub use status_badge::*;
 pub use tab_bar::*;
 pub use url_bar::*;
+pub use websocket_composer::*;
+pub use websocket_message_list::*;
+pub use websocket_status::*;

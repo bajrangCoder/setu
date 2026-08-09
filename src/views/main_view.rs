@@ -32,8 +32,8 @@ use crate::entities::{
     CollectionDestination, CollectionDestinationEntry, CollectionsEntity, EnvironmentColor,
     EnvironmentScope, EnvironmentVariable, EnvironmentsEntity, HistoryEntity, HistoryGrouping,
     HistoryRow, HttpMethod, PreferredLayout, RequestBody, RequestData, RequestEntity, RequestEvent,
-    ResponseData, ResponseEntity, SidebarLoadState, UiPreferences, UiPreferencesStore,
-    WorkspacesEntity,
+    ResponseData, ResponseEntity, SavedRequestData, SidebarLoadState, UiPreferences,
+    UiPreferencesStore, WebSocketHistoryResult, WebSocketRequestData, WorkspacesEntity,
 };
 use crate::http::{HttpClient, InFlightRequest};
 use crate::icons::IconName;
@@ -42,6 +42,7 @@ use crate::utils::{close_dialog, open_dialog};
 use crate::views::environment_view::EnvironmentView;
 use crate::views::request_view::RequestView;
 use crate::views::response_view::ResponseView;
+use crate::views::websocket_view::WebSocketView;
 use crate::views::{CommandId, CommandPaletteEvent, CommandPaletteView};
 
 #[derive(Clone)]
@@ -77,6 +78,9 @@ pub enum TabContent {
         in_flight_request: Option<InFlightRequest>,
         request_generation: RequestGeneration,
     },
+    WebSocket {
+        view: Entity<WebSocketView>,
+    },
     Environment {
         environment_id: Uuid,
         view: Entity<EnvironmentView>,
@@ -94,6 +98,14 @@ pub struct TabState {
 impl TabState {
     pub fn is_environment(&self, id: Uuid) -> bool {
         matches!(&self.content, TabContent::Environment { environment_id, .. } if *environment_id == id)
+    }
+
+    pub fn protocol(&self) -> ProtocolType {
+        match &self.content {
+            TabContent::Request { .. } => ProtocolType::Rest,
+            TabContent::WebSocket { .. } => ProtocolType::WebSocket,
+            TabContent::Environment { .. } => ProtocolType::Rest,
+        }
     }
 
     #[allow(dead_code)]
@@ -642,6 +654,8 @@ impl MainView {
             let history = self.history.read(cx);
             history.get_entry(entry_id).map(|entry| {
                 (
+                    entry.websocket_request.clone(),
+                    entry.websocket_result.clone(),
                     entry.request.clone(),
                     entry.response.clone(),
                     entry.display_name(),
@@ -649,9 +663,23 @@ impl MainView {
             })
         };
 
-        let Some((request_data, response_data, tab_name)) = entry_data else {
+        let Some((websocket_request, websocket_result, request_data, response_data, tab_name)) =
+            entry_data
+        else {
             return;
         };
+
+        if let Some(websocket_request) = websocket_request {
+            self.open_websocket_tab_with_history(
+                websocket_request,
+                websocket_result,
+                tab_name,
+                None,
+                window,
+                cx,
+            );
+            return;
+        }
 
         // Derive body type from the stored request body
         let body_type = BodyType::from_request_body(&request_data.body);
@@ -817,8 +845,18 @@ impl MainView {
                 .map(|node| (node.request.clone(), node.display_name()))
         };
 
-        let Some((request_data, tab_name)) = item_data else {
+        let Some((saved_request, tab_name)) = item_data else {
             return;
+        };
+
+        if let SavedRequestData::WebSocket(ws_data) = saved_request {
+            self.open_websocket_tab(ws_data, tab_name, Some(collection_id), window, cx);
+            return;
+        }
+
+        let request_data = match saved_request {
+            SavedRequestData::Http(data) => data,
+            SavedRequestData::WebSocket(_) => unreachable!(),
         };
 
         // Derive body type from the stored request body
@@ -1438,6 +1476,7 @@ impl MainView {
         });
     }
 
+    #[allow(dead_code)]
     pub fn save_request_to_destination(
         &mut self,
         destination: CollectionDestination,
@@ -1447,11 +1486,24 @@ impl MainView {
     ) {
         let mut request_data = request_data;
         request_data.name = request_name;
+        self.save_saved_request_to_destination(
+            destination,
+            SavedRequestData::Http(request_data),
+            cx,
+        );
+    }
+
+    pub fn save_saved_request_to_destination(
+        &mut self,
+        destination: CollectionDestination,
+        request: SavedRequestData,
+        cx: &mut Context<Self>,
+    ) {
         self.collections.update(cx, |collections, cx| {
-            collections.add_request_node(
+            collections.add_saved_request_node(
                 destination.collection_id,
                 destination.folder_id,
-                request_data,
+                request,
                 cx,
             );
         });
@@ -1461,8 +1513,33 @@ impl MainView {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     fn build_active_request_snapshot(&mut self, cx: &mut Context<Self>) -> Option<RequestData> {
         self.build_request_snapshot_for_tab(self.active_tab_index, cx)
+    }
+
+    fn build_active_saved_request_snapshot(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<SavedRequestData> {
+        let tab_index = self.active_tab_index;
+        let tab = self.tabs.get(tab_index)?;
+        match &tab.content {
+            TabContent::Request { .. } => self
+                .build_request_snapshot_for_tab(tab_index, cx)
+                .map(SavedRequestData::Http),
+            TabContent::WebSocket { view } => {
+                let view = view.clone();
+                let mut data = view.update(cx, |v, cx| v.snapshot_request(cx));
+                if !self.tabs[tab_index].is_custom_name {
+                    data.name = data.display_name();
+                } else {
+                    data.name = self.tabs[tab_index].name.clone();
+                }
+                Some(SavedRequestData::WebSocket(data))
+            }
+            TabContent::Environment { .. } => None,
+        }
     }
 
     fn build_request_snapshot_for_tab(
@@ -1594,21 +1671,223 @@ impl MainView {
     }
 
     fn cancel_in_flight_for_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get_mut(index)
-            && let TabContent::Request {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        match &mut tab.content {
+            TabContent::Request {
                 request,
                 response,
                 in_flight_request,
                 request_generation,
                 ..
-            } = &mut tab.content
-            && let Some(mut in_flight) = in_flight_request.take()
-        {
-            let _ = in_flight.cancel();
-            request_generation.advance();
-            request.update(cx, |req, cx| req.set_sending(false, cx));
-            response.update(cx, |resp, cx| resp.set_cancelled(cx));
+            } => {
+                if let Some(mut in_flight) = in_flight_request.take() {
+                    let _ = in_flight.cancel();
+                    request_generation.advance();
+                    request.update(cx, |req, cx| req.set_sending(false, cx));
+                    response.update(cx, |resp, cx| resp.set_cancelled(cx));
+                }
+            }
+            TabContent::WebSocket { view } => {
+                view.update(cx, |v, cx| v.terminate(cx));
+            }
+            TabContent::Environment { .. } => {}
         }
+    }
+
+    /// Open a WebSocket tab with the given configuration.
+    pub fn open_websocket_tab(
+        &mut self,
+        request: WebSocketRequestData,
+        tab_name: String,
+        collection_id: Option<Uuid>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_websocket_tab_with_history(request, None, tab_name, collection_id, _window, cx);
+    }
+
+    fn open_websocket_tab_with_history(
+        &mut self,
+        request: WebSocketRequestData,
+        initial_history: Option<WebSocketHistoryResult>,
+        tab_name: String,
+        collection_id: Option<Uuid>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_custom_name = tab_name != "New WebSocket";
+        let environments = self.environments.clone();
+        let history = self.history.clone();
+        let completion_engine = self.completion_engine.clone();
+        let view = cx.new(|cx| {
+            WebSocketView::new(
+                request,
+                environments,
+                history,
+                collection_id,
+                completion_engine,
+                initial_history,
+                cx,
+            )
+        });
+        let tab_id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        let tab = TabState {
+            id: tab_id,
+            name: tab_name,
+            is_custom_name,
+            content: TabContent::WebSocket { view },
+            collection_id,
+        };
+        self.tabs.push(tab);
+        self.active_tab_index = self.tabs.len() - 1;
+        self.tab_scroll_handle.scroll_to_item(self.active_tab_index);
+        cx.notify();
+    }
+
+    /// Create a blank WebSocket tab.
+    pub fn new_websocket_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_websocket_tab(
+            WebSocketRequestData::default(),
+            "New WebSocket".to_string(),
+            None,
+            window,
+            cx,
+        );
+    }
+
+    /// Switch the active tab's protocol (REST <-> WebSocket).
+    pub fn set_active_protocol(
+        &mut self,
+        protocol: ProtocolType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(self.active_tab_index) else {
+            return;
+        };
+        let current = tab.protocol();
+        if current == protocol || matches!(tab.content, TabContent::Environment { .. }) {
+            return;
+        }
+        if !matches!(protocol, ProtocolType::Rest | ProtocolType::WebSocket) {
+            return;
+        }
+
+        // Convert empty-ish tabs in place; otherwise open a fresh tab of the target type.
+        let is_emptyish = match &tab.content {
+            TabContent::Request {
+                request, url_input, ..
+            } => {
+                let url = url_input
+                    .as_ref()
+                    .map(|i| i.read(cx).text().to_string())
+                    .unwrap_or_else(|| request.read(cx).url().to_string());
+                url.trim().is_empty() && !tab.is_custom_name
+            }
+            TabContent::WebSocket { view } => {
+                view.read(cx).current_url(cx).trim().is_empty() && !tab.is_custom_name
+            }
+            TabContent::Environment { .. } => false,
+        };
+
+        if !is_emptyish {
+            // Ask before discarding non-empty configuration.
+            let this = cx.entity().clone();
+            let target = protocol;
+            open_dialog(window, cx, move |dialog, _, _| {
+                let this_click = this.clone();
+                dialog
+                    .title("Switch protocol?")
+                    .child(
+                        "Switching protocols opens a new tab so your current request is kept. Continue?",
+                    )
+                    .footer({
+                        DialogFooter::new()
+                            .child(
+                                Button::new("switch-protocol-confirm")
+                                    .primary()
+                                    .label("Open new tab")
+                                    .on_click(move |_, window, cx| {
+                                        this_click.update(cx, |view, cx| match target {
+                                            ProtocolType::WebSocket => {
+                                                view.new_websocket_tab(window, cx);
+                                            }
+                                            ProtocolType::Rest => {
+                                                view.new_tab(cx);
+                                            }
+                                            _ => {}
+                                        });
+                                        close_dialog(window, cx);
+                                    }),
+                            )
+                            .child(
+                                Button::new("switch-protocol-cancel")
+                                    .label("Cancel")
+                                    .on_click(|_, window, cx| close_dialog(window, cx)),
+                            )
+                    })
+            });
+            return;
+        }
+
+        // Replace empty active tab content.
+        let collection_id = tab.collection_id;
+        let tab_id = tab.id;
+        match protocol {
+            ProtocolType::WebSocket => {
+                let environments = self.environments.clone();
+                let history = self.history.clone();
+                let completion_engine = self.completion_engine.clone();
+                let view = cx.new(|cx| {
+                    WebSocketView::new(
+                        WebSocketRequestData::default(),
+                        environments,
+                        history,
+                        collection_id,
+                        completion_engine,
+                        None,
+                        cx,
+                    )
+                });
+                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                    tab.name = "New WebSocket".to_string();
+                    tab.is_custom_name = false;
+                    tab.content = TabContent::WebSocket { view };
+                    tab.id = tab_id;
+                }
+            }
+            ProtocolType::Rest => {
+                let request = cx.new(|_| RequestEntity::new());
+                let response = cx.new(|_| ResponseEntity::new());
+                let method_dropdown = cx.new(|_| MethodDropdownState::new(HttpMethod::Get));
+                let completion_engine = self.completion_engine.clone();
+                let request_view = cx.new(|cx| {
+                    RequestView::new(request.clone(), BodyType::None, cx)
+                        .with_completion_engine(completion_engine)
+                });
+                let response_view = cx.new(|cx| ResponseView::new(response.clone(), cx));
+                Self::subscribe_request_changes(&request, cx);
+                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                    tab.name = "New Request".to_string();
+                    tab.is_custom_name = false;
+                    tab.content = TabContent::Request {
+                        request,
+                        response,
+                        url_input: None,
+                        method_dropdown,
+                        request_view,
+                        response_view,
+                        in_flight_request: None,
+                        request_generation: RequestGeneration::default(),
+                    };
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 
     fn cancel_in_flight_for_all_tabs(&mut self, cx: &mut Context<Self>) {
@@ -2073,7 +2352,7 @@ impl MainView {
     }
 
     pub fn show_save_to_collection_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(request_data) = self.build_active_request_snapshot(cx) else {
+        let Some(saved_request) = self.build_active_saved_request_snapshot(cx) else {
             window.push_notification(
                 (NotificationType::Warning, "No active request to save."),
                 cx,
@@ -2087,8 +2366,9 @@ impl MainView {
         };
 
         let this = cx.entity().clone();
+        let default_name = saved_request.name().to_string();
         let request_name_input =
-            cx.new(|cx| InputState::new(window, cx).default_value(&request_data.name));
+            cx.new(|cx| InputState::new(window, cx).default_value(&default_name));
 
         if destination_options.is_empty() {
             let collection_name_input =
@@ -2096,7 +2376,7 @@ impl MainView {
             let request_name_for_footer = request_name_input.clone();
             let collection_name_for_footer = collection_name_input.clone();
             let this_for_footer = this.clone();
-            let request_for_footer = request_data.clone();
+            let request_for_footer = saved_request.clone();
 
             open_dialog(window, cx, move |dialog, _, _| {
                 let request_name_for_buttons = request_name_for_footer.clone();
@@ -2156,13 +2436,14 @@ impl MainView {
                                                     collections
                                                         .create_collection(&collection_name, cx)
                                                 });
-                                            view.save_request_to_destination(
+                                            let mut request = request_click.clone();
+                                            request.set_name(request_name);
+                                            view.save_saved_request_to_destination(
                                                 CollectionDestination {
                                                     collection_id,
                                                     folder_id: None,
                                                 },
-                                                request_name,
-                                                request_click.clone(),
+                                                request,
                                                 cx,
                                             );
                                         });
@@ -2192,7 +2473,7 @@ impl MainView {
         let request_name_for_footer = request_name_input.clone();
         let destination_for_footer = destination_select.clone();
         let this_for_footer = this.clone();
-        let request_for_footer = request_data.clone();
+        let request_for_footer = saved_request.clone();
 
         open_dialog(window, cx, move |dialog, _, _| {
             let request_name_for_buttons = request_name_for_footer.clone();
@@ -2241,10 +2522,11 @@ impl MainView {
                                     };
 
                                     this_click.update(cx, |view, cx| {
-                                        view.save_request_to_destination(
+                                        let mut request = request_click.clone();
+                                        request.set_name(request_name);
+                                        view.save_saved_request_to_destination(
                                             selection.destination,
-                                            request_name,
-                                            request_click.clone(),
+                                            request,
                                             cx,
                                         );
                                     });
@@ -2494,11 +2776,29 @@ impl MainView {
     }
 
     /// Send the current request
-    pub fn send_request(&mut self, cx: &mut Context<Self>) {
+    pub fn send_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab_index = self.active_tab_index;
         let Some(tab) = self.tabs.get(tab_index) else {
             return;
         };
+
+        // WebSocket: connect when idle, send composer payload when connected.
+        if let TabContent::WebSocket { view } = &tab.content {
+            let view = view.clone();
+            view.update(cx, |v, cx| match v.connection_state() {
+                crate::entities::WebSocketConnectionState::Disconnected => {
+                    v.connect(window, cx);
+                }
+                crate::entities::WebSocketConnectionState::Connected => {
+                    v.send_from_composer(window, cx);
+                }
+                crate::entities::WebSocketConnectionState::Connecting => {
+                    v.cancel_connect(cx);
+                }
+                crate::entities::WebSocketConnectionState::Closing => {}
+            });
+            return;
+        }
 
         let TabContent::Request {
             request: request_entity,
@@ -2705,26 +3005,41 @@ impl MainView {
             return;
         };
 
-        if let TabContent::Request {
-            request,
-            response,
-            in_flight_request,
-            request_generation,
-            ..
-        } = &mut tab.content
-        {
-            let is_sending = request.read(cx).is_sending();
-            if !is_sending {
-                return;
-            }
+        match &mut tab.content {
+            TabContent::Request {
+                request,
+                response,
+                in_flight_request,
+                request_generation,
+                ..
+            } => {
+                let is_sending = request.read(cx).is_sending();
+                if !is_sending {
+                    return;
+                }
 
-            if let Some(mut in_flight) = in_flight_request.take() {
-                let _ = in_flight.cancel();
+                if let Some(mut in_flight) = in_flight_request.take() {
+                    let _ = in_flight.cancel();
+                }
+                request_generation.advance();
+                request.update(cx, |r, cx| r.set_sending(false, cx));
+                response.update(cx, |r, cx| r.set_cancelled(cx));
+                cx.notify();
             }
-            request_generation.advance();
-            request.update(cx, |r, cx| r.set_sending(false, cx));
-            response.update(cx, |r, cx| r.set_cancelled(cx));
-            cx.notify();
+            TabContent::WebSocket { view } => {
+                let view = view.clone();
+                view.update(cx, |v, cx| match v.connection_state() {
+                    crate::entities::WebSocketConnectionState::Connecting => {
+                        v.cancel_connect(cx);
+                    }
+                    crate::entities::WebSocketConnectionState::Connected
+                    | crate::entities::WebSocketConnectionState::Closing => {
+                        v.disconnect(cx);
+                    }
+                    crate::entities::WebSocketConnectionState::Disconnected => {}
+                });
+            }
+            TabContent::Environment { .. } => {}
         }
     }
 
@@ -2797,7 +3112,9 @@ impl MainView {
 
     pub fn execute_command(&mut self, cmd_id: CommandId, cx: &mut Context<Self>) {
         match cmd_id {
-            CommandId::SendRequest => self.send_request(cx),
+            CommandId::SendRequest => {
+                self.pending_window_command = Some(CommandId::SendRequest);
+            }
             CommandId::CancelRequest => self.cancel_request(cx),
             CommandId::NewRequest => self.new_tab(cx),
             CommandId::CloseTab => self.close_current_tab(cx),
@@ -2896,6 +3213,17 @@ impl MainView {
 
     pub fn duplicate_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(current_tab) = self.active_tab() {
+            if let TabContent::WebSocket { view } = &current_tab.content {
+                let view = view.clone();
+                let name = format!("{} (copy)", current_tab.name);
+                let collection_id = current_tab.collection_id;
+                let mut request = view.update(cx, |view, cx| view.snapshot_request(cx));
+                request.id = Uuid::new_v4();
+                request.name = name.clone();
+                self.open_websocket_tab(request, name, collection_id, window, cx);
+                return;
+            }
+
             let TabContent::Request {
                 request: old_request,
                 url_input: old_url_input,
@@ -3058,15 +3386,19 @@ impl MainView {
     }
 
     pub fn focus_url_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active_tab_index)
-            && let TabContent::Request {
-                url_input: Some(url_input),
-                ..
-            } = &tab.content
-        {
-            url_input.update(cx, |state, cx| {
-                state.focus(window, cx);
-            });
+        if let Some(tab) = self.tabs.get(self.active_tab_index) {
+            match &tab.content {
+                TabContent::Request {
+                    url_input: Some(url_input),
+                    ..
+                } => {
+                    url_input.update(cx, |state, cx| state.focus(window, cx));
+                }
+                TabContent::WebSocket { view } => {
+                    view.update(cx, |view, cx| view.focus_url(window, cx));
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -3087,6 +3419,7 @@ impl Render for MainView {
                 CommandId::FocusUrlBar => self.focus_url_bar(window, cx),
                 CommandId::SaveToCollection => self.show_save_to_collection_dialog(window, cx),
                 CommandId::ImportCollection => self.import_collection_from_file(window, cx),
+                CommandId::SendRequest => self.send_request(window, cx),
                 _ => {}
             }
         }
@@ -3127,6 +3460,14 @@ impl Render for MainView {
                             Self::derive_tab_name(&url)
                         };
                         (name, TabIcon::Method(method))
+                    }
+                    TabContent::WebSocket { view } => {
+                        let name = if tab.is_custom_name {
+                            tab.name.clone()
+                        } else {
+                            view.read(cx).display_name(cx)
+                        };
+                        (name, TabIcon::Icon(IconName::Link))
                     }
                     TabContent::Environment { environment_id, .. } => {
                         let name = self
@@ -3221,8 +3562,8 @@ impl Render for MainView {
             .bg(theme.background)
             .text_color(theme.foreground)
             // Request actions
-            .on_action(cx.listener(|this, _: &SendRequest, _window, cx| {
-                this.send_request(cx);
+            .on_action(cx.listener(|this, _: &SendRequest, window, cx| {
+                this.send_request(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CancelRequest, _window, cx| {
                 this.cancel_request(cx);
@@ -3660,6 +4001,7 @@ impl Render for MainView {
                                 TabContent::Environment { view, .. } => {
                                     view.clone().into_any_element()
                                 }
+                                TabContent::WebSocket { view } => view.clone().into_any_element(),
                                 TabContent::Request { .. } => {
                                     if let Some((
                                         url_input,
@@ -3852,9 +4194,9 @@ impl MainView {
                             UrlBar::new(input)
                                 .method_dropdown(method_dropdown, request)
                                 .loading(is_loading)
-                                .on_send(move |_, _, cx| {
+                                .on_send(move |_, window, cx| {
                                     this_for_send.update(cx, |view, cx| {
-                                        view.send_request(cx);
+                                        view.send_request(window, cx);
                                     });
                                 })
                                 .on_cancel(move |_, _, cx| {
@@ -4125,7 +4467,18 @@ impl MainView {
                                 menu
                             }),
                     )
-                    .child(ProtocolSelector::new(ProtocolType::Rest)),
+                    .child({
+                        let selected = self
+                            .active_tab()
+                            .map(|tab| tab.protocol())
+                            .unwrap_or(ProtocolType::Rest);
+                        let this_for_protocol = this_for_layout.clone();
+                        ProtocolSelector::new(selected).on_change(move |protocol, window, cx| {
+                            this_for_protocol.update(cx, |view, cx| {
+                                view.set_active_protocol(protocol, window, cx);
+                            });
+                        })
+                    }),
             )
             .child(
                 div()

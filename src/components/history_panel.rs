@@ -271,10 +271,15 @@ impl HistoryPanel {
         on_delete: Option<Rc<dyn Fn(Uuid, &mut Window, &mut App) + 'static>>,
         on_star: Option<Rc<dyn Fn(Uuid, &mut Window, &mut App) + 'static>>,
     ) -> AnyElement {
-        let method_str = entry.method.as_str().to_string();
+        let method_str = if entry.is_websocket {
+            "WS".to_string()
+        } else {
+            entry.method.as_str().to_string()
+        };
         let is_starred = entry.starred;
         let full_timestamp = entry.full_timestamp.clone();
         let url_display = entry.url_display.clone();
+        let websocket_message_count = entry.websocket_message_count;
         let entry_id = entry.id;
 
         let star_icon = if is_starred {
@@ -337,6 +342,15 @@ impl HistoryPanel {
                             .child(url_display),
                     ),
             )
+            .when(websocket_message_count > 0, |element| {
+                element.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(9.0))
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{} msgs", websocket_message_count)),
+                )
+            })
             .child(
                 div()
                     .absolute()
@@ -485,7 +499,11 @@ impl RenderOnce for HistoryPanel {
                                 row_index,
                                 entry,
                                 &list_theme,
-                                method_color(&entry.method, cx),
+                                if entry.is_websocket {
+                                    list_theme.primary
+                                } else {
+                                    method_color(&entry.method, cx)
+                                },
                                 on_load.clone(),
                                 on_delete.clone(),
                                 on_star.clone(),

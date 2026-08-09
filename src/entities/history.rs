@@ -9,7 +9,10 @@ use uuid::Uuid;
 
 use crate::utils::{DebouncedJsonWriter, shared_tokio_runtime};
 
-use super::{HttpMethod, RequestData, ResponseData, SidebarLoadState, default_workspace_id};
+use super::{
+    HttpMethod, RequestBody, RequestData, ResponseData, SidebarLoadState, WebSocketHistoryResult,
+    WebSocketRequestData, default_workspace_id,
+};
 
 const HISTORY_STORAGE_VERSION: u32 = 2;
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
@@ -28,6 +31,10 @@ pub struct HistoryEntry {
     pub timestamp: DateTime<Utc>,
     #[serde(default)]
     pub starred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websocket_request: Option<WebSocketRequestData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websocket_result: Option<WebSocketHistoryResult>,
 }
 
 impl HistoryEntry {
@@ -38,10 +45,36 @@ impl HistoryEntry {
             response,
             timestamp: Utc::now(),
             starred: false,
+            websocket_request: None,
+            websocket_result: None,
+        }
+    }
+
+    pub fn new_websocket(request: WebSocketRequestData, result: WebSocketHistoryResult) -> Self {
+        let summary = RequestData {
+            id: request.id,
+            name: request.name.clone(),
+            url: request.url.clone(),
+            method: HttpMethod::Get,
+            headers: request.headers.clone(),
+            body: RequestBody::None,
+            is_sending: false,
+        };
+        Self {
+            id: Uuid::new_v4(),
+            request: summary,
+            response: None,
+            timestamp: Utc::now(),
+            starred: false,
+            websocket_request: Some(request),
+            websocket_result: Some(result),
         }
     }
 
     pub fn display_name(&self) -> String {
+        if let Some(request) = &self.websocket_request {
+            return request.display_name();
+        }
         if !self.request.name.is_empty() && self.request.name != "New Request" {
             self.request.name.clone()
         } else if !self.request.url.is_empty() {
@@ -111,6 +144,8 @@ pub struct HistoryRowEntry {
     pub url_display: String,
     pub full_timestamp: String,
     pub starred: bool,
+    pub is_websocket: bool,
+    pub websocket_message_count: usize,
 }
 
 impl HistoryRowEntry {
@@ -125,6 +160,11 @@ impl HistoryRowEntry {
             },
             full_timestamp: entry.timestamp.format("%b %d, %Y at %H:%M:%S").to_string(),
             starred: entry.starred,
+            is_websocket: entry.websocket_request.is_some(),
+            websocket_message_count: entry
+                .websocket_result
+                .as_ref()
+                .map_or(0, |result| result.messages.len()),
         }
     }
 }
@@ -161,7 +201,9 @@ impl HistoryRowsSnapshot {
                         .method
                         .as_str()
                         .to_ascii_lowercase()
-                        .contains(&query))
+                        .contains(&query)
+                    || (entry.websocket_request.is_some()
+                        && ("ws".contains(&query) || "websocket".contains(&query))))
         };
 
         match grouping {
@@ -441,6 +483,88 @@ impl HistoryEntity {
         cx.notify();
     }
 
+    pub fn add_websocket_entry(
+        &mut self,
+        request: WebSocketRequestData,
+        result: WebSocketHistoryResult,
+        cx: &mut Context<Self>,
+    ) -> Uuid {
+        let entry = HistoryEntry::new_websocket(request, result);
+        let id = entry.id;
+
+        let entries = Arc::make_mut(&mut self.entries);
+        entries.insert(0, Arc::new(entry));
+        if entries.len() > self.max_entries {
+            entries.pop();
+        }
+
+        self.save_to_file();
+        cx.emit(HistoryEvent::EntryAdded(id));
+        cx.notify();
+        id
+    }
+
+    pub fn append_websocket_message(
+        &mut self,
+        id: Uuid,
+        message: &super::WebSocketMessageEntry,
+        persist: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let appended = {
+            let entries = Arc::make_mut(&mut self.entries);
+            let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
+                return false;
+            };
+            let entry = Arc::make_mut(entry);
+            let Some(result) = entry.websocket_result.as_mut() else {
+                return false;
+            };
+            result.append_message(message)
+        };
+        if persist {
+            self.save_to_file();
+            if appended {
+                cx.emit(HistoryEvent::EntryUpdated(id));
+                cx.notify();
+            }
+        }
+        appended
+    }
+
+    pub fn clear_websocket_messages(&mut self, id: Uuid, cx: &mut Context<Self>) -> bool {
+        let cleared = {
+            let entries = Arc::make_mut(&mut self.entries);
+            let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
+                return false;
+            };
+            let entry = Arc::make_mut(entry);
+            let Some(result) = entry.websocket_result.as_mut() else {
+                return false;
+            };
+            if result.messages.is_empty() {
+                false
+            } else {
+                result.messages.clear();
+                true
+            }
+        };
+        if cleared {
+            self.save_to_file();
+            cx.emit(HistoryEvent::EntryUpdated(id));
+            cx.notify();
+        }
+        cleared
+    }
+
+    pub fn persist_websocket_entry(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if self.entries.iter().any(|entry| entry.id == id) {
+            self.save_to_file();
+            cx.emit(HistoryEvent::EntryUpdated(id));
+            cx.notify();
+        }
+    }
+
     pub fn remove_entry(&mut self, id: Uuid, cx: &mut Context<Self>) {
         let entries = Arc::make_mut(&mut self.entries);
         if let Some(pos) = entries.iter().position(|e| e.id == id) {
@@ -513,7 +637,9 @@ impl HistoryEntity {
     fn extract_domain(url: &str) -> String {
         let url = url
             .trim_start_matches("https://")
-            .trim_start_matches("http://");
+            .trim_start_matches("http://")
+            .trim_start_matches("wss://")
+            .trim_start_matches("ws://");
 
         url.split('/').next().unwrap_or("Unknown").to_string()
     }
@@ -626,6 +752,8 @@ mod tests {
             response: None,
             timestamp: Utc::now(),
             starred: false,
+            websocket_request: None,
+            websocket_result: None,
         }
     }
 
@@ -800,8 +928,53 @@ mod tests {
             "localhost:3000"
         );
         assert_eq!(
+            HistoryEntity::extract_domain("wss://echo.example.com/socket"),
+            "echo.example.com"
+        );
+        assert_eq!(
             HistoryEntity::extract_domain("example.com/path"),
             "example.com"
         );
+    }
+
+    #[test]
+    fn websocket_entries_round_trip_and_render_as_websocket_rows() {
+        let request = WebSocketRequestData {
+            url: "wss://echo.example.com/socket".to_string(),
+            ..WebSocketRequestData::default()
+        };
+        let entry = HistoryEntry::new_websocket(
+            request.clone(),
+            WebSocketHistoryResult {
+                connected: true,
+                duration_ms: Some(42),
+                status_code: Some(101),
+                selected_subprotocol: Some("chat".to_string()),
+                error: None,
+                messages: Vec::new(),
+            },
+        );
+
+        assert_eq!(entry.display_name(), "echo.example.com/socket");
+        assert!(HistoryRowEntry::from_entry(&entry).is_websocket);
+
+        let encoded = serde_json::to_string(&entry).expect("serialize websocket history");
+        let decoded: HistoryEntry =
+            serde_json::from_str(&encoded).expect("deserialize websocket history");
+        assert_eq!(decoded.websocket_request.unwrap().url, request.url);
+        assert_eq!(decoded.websocket_result.unwrap().status_code, Some(101));
+    }
+
+    #[test]
+    fn legacy_http_entries_default_websocket_fields_to_none() {
+        let entry = sample_entry("Health", "https://example.com/health", HttpMethod::Get);
+        let mut json = serde_json::to_value(entry).expect("serialize history entry");
+        let object = json.as_object_mut().expect("history entry object");
+        object.remove("websocket_request");
+        object.remove("websocket_result");
+
+        let decoded: HistoryEntry = serde_json::from_value(json).expect("decode legacy history");
+        assert!(decoded.websocket_request.is_none());
+        assert!(decoded.websocket_result.is_none());
     }
 }

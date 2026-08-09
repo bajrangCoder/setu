@@ -380,6 +380,50 @@ impl AuthEditor {
             api_key_in_header: self.api_key_location == ApiKeyLocation::Header,
         }
     }
+
+    /// Load a config into the editor (for restored WebSocket / saved requests).
+    pub fn load_config(
+        &mut self,
+        config: &AuthConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.auth_type = config.auth_type;
+        self.auth_type_select.update(cx, |state, cx| {
+            state.set_selected_value(&config.auth_type, window, cx);
+        });
+        self.api_key_location = if config.api_key_in_header {
+            ApiKeyLocation::Header
+        } else {
+            ApiKeyLocation::QueryParam
+        };
+        self.api_key_location_select.update(cx, |state, cx| {
+            state.set_selected_value(&self.api_key_location, window, cx);
+        });
+
+        self.ensure_inputs(window, cx);
+        if let Some(input) = &self.username_input {
+            let value = config.username.clone();
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        if let Some(input) = &self.password_input {
+            let value = config.password.clone();
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        if let Some(input) = &self.token_input {
+            let value = config.token.clone();
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        if let Some(input) = &self.api_key_name_input {
+            let value = config.api_key_name.clone();
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        if let Some(input) = &self.api_key_value_input {
+            let value = config.api_key_value.clone();
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        cx.notify();
+    }
 }
 
 impl Focusable for AuthEditor {

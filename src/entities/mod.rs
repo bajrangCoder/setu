@@ -5,6 +5,7 @@ pub mod load_state;
 pub mod preferences;
 pub mod request;
 pub mod response;
+pub mod websocket;
 pub mod workspace;
 
 pub use collections::*;
@@ -14,4 +15,5 @@ pub use load_state::*;
 pub use preferences::*;
 pub use request::*;
 pub use response::*;
+pub use websocket::*;
 pub use workspace::*;

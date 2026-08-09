@@ -61,7 +61,9 @@ enum CollectionTreeRow {
         collection_id: Uuid,
         id: Uuid,
         name: String,
-        method: HttpMethod,
+        /// HTTP method label (GET/POST/...) or "WS" for WebSocket.
+        method_label: String,
+        is_websocket: bool,
     },
 }
 
@@ -230,13 +232,20 @@ impl CollectionsPanel {
             CollectionNode::Request(request) => {
                 let id = Self::request_tree_id(collection_id, request.id);
                 let name = request.display_name();
+                let (method_label, is_websocket) = match &request.request {
+                    crate::entities::SavedRequestData::Http(http) => {
+                        (http.method.as_str().to_string(), false)
+                    }
+                    crate::entities::SavedRequestData::WebSocket(_) => ("WS".to_string(), true),
+                };
                 rows.insert(
                     id.clone(),
                     CollectionTreeRow::Request {
                         collection_id,
                         id: request.id,
                         name: name.clone(),
-                        method: request.request.method,
+                        method_label,
+                        is_websocket,
                     },
                 );
                 TreeItem::new(id, name)
@@ -552,7 +561,10 @@ impl CollectionsPanel {
             .into_any_element()
     }
 
-    fn render_method_badge(method_str: &'static str, method_color: gpui::Hsla) -> AnyElement {
+    fn render_method_badge(
+        method_str: impl Into<SharedString>,
+        method_color: gpui::Hsla,
+    ) -> AnyElement {
         div()
             .min_w(px(36.0))
             .flex_shrink_0()
@@ -564,7 +576,7 @@ impl CollectionsPanel {
             .font_weight(gpui::FontWeight::BOLD)
             .text_size(px(9.0))
             .text_center()
-            .child(method_str)
+            .child(method_str.into())
             .into_any_element()
     }
 
@@ -849,20 +861,37 @@ impl CollectionsPanel {
         collection_id: Uuid,
         request_id: Uuid,
         name: &str,
-        method: HttpMethod,
+        method_label: &str,
+        is_websocket: bool,
         depth: usize,
         theme: &gpui_component::theme::ThemeColor,
         callbacks: &PanelCallbacks,
     ) -> AnyElement {
         let group_id = SharedString::from(format!("request-row-{collection_id}-{request_id}"));
         let action_id = SharedString::from(format!("request-actions-{collection_id}-{request_id}"));
-        let m_color = method_color(&method, cx);
+        let m_color = if is_websocket {
+            // Teal accent for WebSocket badges.
+            gpui::hsla(168.0 / 360.0, 0.67, 0.47, 1.0)
+        } else {
+            // Map label back to HttpMethod for color when possible.
+            let method = match method_label {
+                "GET" => HttpMethod::Get,
+                "POST" => HttpMethod::Post,
+                "PUT" => HttpMethod::Put,
+                "DELETE" => HttpMethod::Delete,
+                "PATCH" => HttpMethod::Patch,
+                "HEAD" => HttpMethod::Head,
+                "OPTIONS" => HttpMethod::Options,
+                _ => HttpMethod::Get,
+            };
+            method_color(&method, cx)
+        };
         let callbacks_for_load = callbacks.clone();
         let callbacks_for_menu = callbacks.clone();
         let callbacks_for_action = callbacks.clone();
         let context_name = name.to_string();
         let action_name = name.to_string();
-        let method_str = method.as_str();
+        let method_str: SharedString = method_label.to_string().into();
         let row_id = SharedString::from(format!("request-row-{collection_id}-{request_id}"));
 
         let row = div()
@@ -970,14 +999,16 @@ impl CollectionsPanel {
                 collection_id,
                 id,
                 name,
-                method,
+                method_label,
+                is_websocket,
             } => Self::render_request_row(
                 window,
                 cx,
                 *collection_id,
                 *id,
                 name,
-                *method,
+                method_label,
+                *is_websocket,
                 depth,
                 theme,
                 callbacks,

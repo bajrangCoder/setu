@@ -38,7 +38,9 @@ struct DraggedHeader {
 
 /// Header editor
 pub struct HeaderEditor {
-    request: Entity<RequestEntity>,
+    /// Optional HTTP request entity for two-way sync. Standalone mode uses
+    /// only local rows (e.g. WebSocket configuration panels).
+    request: Option<Entity<RequestEntity>>,
     header_rows: Vec<HeaderRow>,
     pending_initial_headers: Option<Vec<(String, String, bool)>>,
     bulk_mode: bool,
@@ -60,7 +62,7 @@ impl HeaderEditor {
         .detach();
 
         let mut editor = Self {
-            request,
+            request: Some(request),
             header_rows: Vec::new(),
             pending_initial_headers: None,
             bulk_mode: false,
@@ -72,6 +74,33 @@ impl HeaderEditor {
         editor.sync_headers_from_request(cx);
 
         editor
+    }
+
+    /// Create a header editor not bound to an HTTP request entity.
+    pub fn new_standalone(
+        initial_headers: Vec<Header>,
+        completion_engine: Option<CompletionEngine>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let pending = if initial_headers.is_empty() {
+            None
+        } else {
+            Some(
+                initial_headers
+                    .into_iter()
+                    .map(|h| (h.key, h.value, h.enabled))
+                    .collect(),
+            )
+        };
+        Self {
+            request: None,
+            header_rows: Vec::new(),
+            pending_initial_headers: pending,
+            bulk_mode: false,
+            bulk_editor: None,
+            focus_handle: cx.focus_handle(),
+            completion_engine,
+        }
     }
 
     fn ensure_bulk_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -199,8 +228,11 @@ impl HeaderEditor {
             return;
         }
 
-        let headers: Vec<(String, String, bool)> = self
-            .request
+        let Some(request) = self.request.as_ref() else {
+            return;
+        };
+
+        let headers: Vec<(String, String, bool)> = request
             .read(cx)
             .headers()
             .iter()
@@ -327,12 +359,14 @@ impl HeaderEditor {
             enabled: true,
         });
 
-        // Also add to request entity
-        let key_for_req = key_owned.clone();
-        let value_for_req = value_owned.clone();
-        self.request.update(cx, |req, cx| {
-            req.add_header(Header::new(&key_for_req, &value_for_req), cx);
-        });
+        // Also add to request entity when bound to HTTP request.
+        if let Some(request) = self.request.as_ref() {
+            let key_for_req = key_owned.clone();
+            let value_for_req = value_owned.clone();
+            request.update(cx, |req, cx| {
+                req.add_header(Header::new(&key_for_req, &value_for_req), cx);
+            });
+        }
 
         cx.notify();
     }
@@ -381,10 +415,12 @@ impl HeaderEditor {
         if index < self.header_rows.len() {
             self.header_rows.remove(index);
 
-            // Also remove from request entity
-            self.request.update(cx, |req, cx| {
-                req.remove_header(index, cx);
-            });
+            // Also remove from request entity when bound to HTTP request.
+            if let Some(request) = self.request.as_ref() {
+                request.update(cx, |req, cx| {
+                    req.remove_header(index, cx);
+                });
+            }
 
             cx.notify();
         }
@@ -394,10 +430,12 @@ impl HeaderEditor {
     pub fn clear_all_headers(&mut self, cx: &mut Context<Self>) {
         self.header_rows.clear();
 
-        // Also clear from request entity
-        self.request.update(cx, |req, cx| {
-            req.clear_headers(cx);
-        });
+        // Also clear from request entity when bound to HTTP request.
+        if let Some(request) = self.request.as_ref() {
+            request.update(cx, |req, cx| {
+                req.clear_headers(cx);
+            });
+        }
 
         cx.notify();
     }
@@ -436,6 +474,22 @@ impl HeaderEditor {
                         .collect()
                 })
                 .unwrap_or_default();
+        }
+
+        // A standalone editor may not have been rendered yet. Preserve its
+        // seeded values when a request is connected or saved from another tab.
+        if self.header_rows.is_empty()
+            && let Some(headers) = self.pending_initial_headers.as_ref()
+        {
+            return headers
+                .iter()
+                .filter(|(key, _, _)| !key.is_empty())
+                .map(|(key, value, enabled)| Header {
+                    key: key.clone(),
+                    value: value.clone(),
+                    enabled: *enabled,
+                })
+                .collect();
         }
 
         self.header_rows

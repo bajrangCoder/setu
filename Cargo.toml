@@ -27,7 +27,7 @@ anyhow = "1.0.104"
 chrono = { version = "0.4.45", features = ["serde"] }
 uuid = { version = "1.24.0", features = ["v4"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "sync", "fs", "time"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "sync", "fs", "time", "macros", "net", "io-util"] }
 rust-embed = "8.12.0"
 urlencoding = "2.1.3"
 mime_guess = "2.0.5"
@@ -50,3 +50,6 @@ rodio = { version = "0.22.2", default-features = false, features = [
     "vorbis",
     "wav",
 ] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", features = ["sink"] }
+http = "1"

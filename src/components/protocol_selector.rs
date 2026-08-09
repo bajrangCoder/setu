@@ -1,6 +1,7 @@
 use gpui::prelude::*;
 use gpui::{App, IntoElement, Styled, Window, div, px};
 use gpui_component::ActiveTheme;
+use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProtocolType {
@@ -22,18 +23,32 @@ impl ProtocolType {
     }
 
     fn is_available(self) -> bool {
-        matches!(self, Self::Rest)
+        matches!(self, Self::Rest | Self::WebSocket)
     }
 }
+
+pub type OnProtocolChange = Rc<dyn Fn(ProtocolType, &mut Window, &mut App) + 'static>;
 
 #[derive(IntoElement)]
 pub struct ProtocolSelector {
     selected: ProtocolType,
+    on_change: Option<OnProtocolChange>,
 }
 
 impl ProtocolSelector {
     pub fn new(selected: ProtocolType) -> Self {
-        Self { selected }
+        Self {
+            selected,
+            on_change: None,
+        }
+    }
+
+    pub fn on_change(
+        mut self,
+        callback: impl Fn(ProtocolType, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_change = Some(Rc::new(callback));
+        self
     }
 }
 
@@ -46,6 +61,8 @@ impl RenderOnce for ProtocolSelector {
             ProtocolType::GraphQL,
             ProtocolType::Sse,
         ];
+        let on_change = self.on_change;
+        let selected = self.selected;
 
         div()
             .flex()
@@ -54,11 +71,13 @@ impl RenderOnce for ProtocolSelector {
             .p(px(2.0))
             .bg(theme.muted)
             .rounded(px(6.0))
-            .children(protocols.into_iter().map(|protocol| {
-                let is_selected = protocol == self.selected;
+            .children(protocols.into_iter().map(move |protocol| {
+                let is_selected = protocol == selected;
                 let is_available = protocol.is_available();
+                let on_change = on_change.clone();
 
                 div()
+                    .id(protocol.label())
                     .relative()
                     .flex()
                     .items_center()
@@ -87,6 +106,13 @@ impl RenderOnce for ProtocolSelector {
                         gpui::FontWeight::MEDIUM
                     } else {
                         gpui::FontWeight::NORMAL
+                    })
+                    .when(is_available, |el| {
+                        el.on_click(move |_, window, cx| {
+                            if let Some(ref callback) = on_change {
+                                callback(protocol, window, cx);
+                            }
+                        })
                     })
                     .child(protocol.label())
                     .when(!is_available, |style| {

@@ -30,6 +30,7 @@ mod importers;
 mod theme;
 mod utils;
 mod views;
+mod websocket;
 
 use app::SetuApp;
 
