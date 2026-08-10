@@ -26,7 +26,7 @@ use crate::components::{
 use crate::entities::{
     AuthConfigData, AuthTypeData, EnvironmentsEntity, Header, HistoryEntity, QueryParamData,
     WebSocketConnectionState, WebSocketHistoryResult, WebSocketRequestData, WebSocketSessionState,
-    append_query_params, validate_ws_url,
+    append_query_params, parse_subprotocols, validate_ws_url,
 };
 use crate::icons::IconName;
 use crate::websocket::{WebSocketClient, WebSocketConnectConfig, WebSocketEvent, WebSocketSession};
@@ -39,6 +39,14 @@ enum WebSocketTab {
     Headers,
     Auth,
     Settings,
+}
+
+struct ResolvedWebSocketRequest {
+    url: String,
+    headers: Vec<Header>,
+    params: Vec<QueryParamData>,
+    auth: AuthConfigData,
+    subprotocols: Vec<String>,
 }
 
 pub struct WebSocketView {
@@ -197,8 +205,7 @@ impl WebSocketView {
         }
 
         // Resolve environment variables just-in-time (never persist resolved secrets).
-        let resolved = self.resolve_for_connect(&request, cx);
-        let (resolved_url, resolved_headers, resolved_params, resolved_auth) = match resolved {
+        let resolved = match self.resolve_for_connect(&request, cx) {
             Ok(v) => v,
             Err(err) => {
                 self.last_error_banner = Some(err.clone());
@@ -220,11 +227,11 @@ impl WebSocketView {
         }
 
         let config = WebSocketConnectConfig {
-            url: resolved_url,
-            headers: resolved_headers,
-            params: resolved_params,
-            auth: resolved_auth,
-            subprotocols: request.subprotocols.clone(),
+            url: resolved.url,
+            headers: resolved.headers,
+            params: resolved.params,
+            auth: resolved.auth,
+            subprotocols: resolved.subprotocols,
             generation,
             ..Default::default()
         };
@@ -240,7 +247,7 @@ impl WebSocketView {
         &self,
         request: &WebSocketRequestData,
         cx: &App,
-    ) -> Result<(String, Vec<Header>, Vec<QueryParamData>, AuthConfigData), String> {
+    ) -> Result<ResolvedWebSocketRequest, String> {
         let env = self.environments.read(cx);
         let url = env
             .resolve_value(self.collection_id, &request.url)
@@ -265,9 +272,19 @@ impl WebSocketView {
         }
 
         let auth = resolve_auth(&env, self.collection_id, &request.auth)?;
+        let subprotocols = resolve_subprotocol_templates(&request.subprotocols, |protocol| {
+            env.resolve_value(self.collection_id, protocol)
+                .map_err(|e| e.user_message())
+        })?;
         // Build full URL for validation display (transport also appends params).
         let _full = append_query_params(url.trim(), &params);
-        Ok((url, headers, params, auth))
+        Ok(ResolvedWebSocketRequest {
+            url,
+            headers,
+            params,
+            auth,
+            subprotocols,
+        })
     }
 
     fn spawn_event_loop(
@@ -1012,4 +1029,45 @@ fn resolve_auth(
             .map_err(|e| e.user_message())?,
         api_key_in_header: auth.api_key_in_header,
     })
+}
+
+fn resolve_subprotocol_templates<E>(
+    templates: &[String],
+    mut resolve: impl FnMut(&str) -> Result<String, E>,
+) -> Result<Vec<String>, E> {
+    let resolved = templates
+        .iter()
+        .map(|template| resolve(template))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(parse_subprotocols(&resolved.join(",")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_subprotocol_templates;
+
+    #[test]
+    fn resolves_subprotocol_templates_before_parsing() {
+        let templates = vec!["{{ws_protocols}}".to_string(), "chat".to_string()];
+
+        let protocols = resolve_subprotocol_templates(&templates, |template| match template {
+            "{{ws_protocols}}" => Ok::<_, String>("graphql-ws, chat".to_string()),
+            value => Ok(value.to_string()),
+        })
+        .expect("subprotocol templates should resolve");
+
+        assert_eq!(protocols, vec!["graphql-ws", "chat"]);
+    }
+
+    #[test]
+    fn rejects_unresolved_subprotocol_templates() {
+        let templates = vec!["{{missing_protocol}}".to_string()];
+
+        let error = resolve_subprotocol_templates(&templates, |_| {
+            Err::<String, _>("Unresolved variable: missing_protocol".to_string())
+        })
+        .expect_err("resolution errors must be returned before transport validation");
+
+        assert_eq!(error, "Unresolved variable: missing_protocol");
+    }
 }
