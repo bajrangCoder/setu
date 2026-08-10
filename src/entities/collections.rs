@@ -9,9 +9,11 @@ use uuid::Uuid;
 use crate::importers::{ImportedCollection, ImportedNode};
 use crate::utils::{DebouncedJsonWriter, shared_tokio_runtime};
 
-use super::{RequestData, SidebarLoadState, default_workspace_id};
+use super::{
+    RequestData, SavedRequestData, SidebarLoadState, WebSocketRequestData, default_workspace_id,
+};
 
-const COLLECTIONS_STORAGE_VERSION: u32 = 2;
+const COLLECTIONS_STORAGE_VERSION: u32 = 3;
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 
 fn default_expanded() -> bool {
@@ -21,36 +23,78 @@ fn default_expanded() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectionRequestNode {
     pub id: Uuid,
-    pub request: RequestData,
+    #[serde(deserialize_with = "deserialize_saved_request")]
+    pub request: SavedRequestData,
 }
 
 impl CollectionRequestNode {
     pub fn new(request: RequestData) -> Self {
         Self {
             id: Uuid::new_v4(),
+            request: SavedRequestData::Http(request),
+        }
+    }
+
+    pub fn new_saved(request: SavedRequestData) -> Self {
+        Self {
+            id: Uuid::new_v4(),
             request,
         }
     }
 
+    #[allow(dead_code)]
+    pub fn new_websocket(request: WebSocketRequestData) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            request: SavedRequestData::WebSocket(request),
+        }
+    }
+
     fn from_legacy(id: Uuid, request: RequestData) -> Self {
-        Self { id, request }
+        Self {
+            id,
+            request: SavedRequestData::Http(request),
+        }
     }
 
     pub fn display_name(&self) -> String {
-        if !self.request.name.is_empty() && self.request.name != "New Request" {
-            self.request.name.clone()
-        } else if !self.request.url.is_empty() {
-            self.request
-                .url
-                .trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .chars()
-                .take(40)
-                .collect()
-        } else {
-            "Untitled Request".to_string()
+        match &self.request {
+            SavedRequestData::Http(req) => {
+                if !req.name.is_empty() && req.name != "New Request" {
+                    req.name.clone()
+                } else if !req.url.is_empty() {
+                    req.url
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .chars()
+                        .take(40)
+                        .collect()
+                } else {
+                    "Untitled Request".to_string()
+                }
+            }
+            SavedRequestData::WebSocket(req) => req.display_name(),
         }
     }
+
+    #[allow(dead_code)]
+    pub fn is_websocket(&self) -> bool {
+        self.request.is_websocket()
+    }
+}
+
+/// Accept tagged SavedRequestData or legacy bare RequestData for migration.
+fn deserialize_saved_request<'de, D>(deserializer: D) -> Result<SavedRequestData, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value.get("request_kind").is_some() {
+        return serde_json::from_value(value).map_err(serde::de::Error::custom);
+    }
+    // Legacy HTTP RequestData (no request_kind tag).
+    let http: RequestData = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+    Ok(SavedRequestData::Http(http))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,14 +169,17 @@ impl CollectionNode {
         match self {
             Self::Folder(folder) => folder.name.to_lowercase().contains(query),
             Self::Request(request) => {
-                request.request.name.to_lowercase().contains(query)
-                    || request.request.url.to_lowercase().contains(query)
-                    || request
-                        .request
-                        .method
-                        .as_str()
-                        .to_lowercase()
-                        .contains(query)
+                let name_match = request.request.name().to_lowercase().contains(query);
+                let url_match = request.request.url().to_lowercase().contains(query);
+                let method_match = match &request.request {
+                    SavedRequestData::Http(http) => {
+                        http.method.as_str().to_lowercase().contains(query)
+                    }
+                    SavedRequestData::WebSocket(_) => {
+                        "websocket".contains(query) || "ws".contains(query)
+                    }
+                };
+                name_match || url_match || method_match
             }
         }
     }
@@ -541,7 +588,7 @@ impl CollectionsEntity {
 
         match node {
             CollectionNode::Folder(folder) => folder.name = new_name.to_string(),
-            CollectionNode::Request(request) => request.request.name = new_name.to_string(),
+            CollectionNode::Request(request) => request.request.set_name(new_name.to_string()),
         }
 
         self.bump_revision();
@@ -620,7 +667,22 @@ impl CollectionsEntity {
         request: RequestData,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
-        let node = CollectionNode::Request(CollectionRequestNode::new(request));
+        self.add_saved_request_node(
+            collection_id,
+            parent_folder_id,
+            SavedRequestData::Http(request),
+            cx,
+        )
+    }
+
+    pub fn add_saved_request_node(
+        &mut self,
+        collection_id: Uuid,
+        parent_folder_id: Option<Uuid>,
+        request: SavedRequestData,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        let node = CollectionNode::Request(CollectionRequestNode::new_saved(request));
         let node_id = node.id();
 
         let Some(collection) = self.collections.iter_mut().find(|c| c.id == collection_id) else {
@@ -792,10 +854,15 @@ impl CollectionNode {
 fn deserialize_store(
     contents: &str,
 ) -> Result<(HashMap<Uuid, Vec<Collection>>, bool), serde_json::Error> {
-    if let Ok(store) = serde_json::from_str::<CollectionsStore>(contents)
-        && store.version == COLLECTIONS_STORAGE_VERSION
-    {
-        return Ok((store.workspaces, false));
+    if let Ok(store) = serde_json::from_str::<CollectionsStore>(contents) {
+        if store.version == COLLECTIONS_STORAGE_VERSION {
+            return Ok((store.workspaces, false));
+        }
+        // v2 and other prior versioned tree stores use the same node shape;
+        // SavedRequestData deserializer accepts legacy bare RequestData.
+        if store.version >= 2 && store.version < COLLECTIONS_STORAGE_VERSION {
+            return Ok((store.workspaces, true));
+        }
     }
 
     if let Ok(store) = serde_json::from_str::<LegacyVersionedCollectionsStore>(contents) {
@@ -1032,7 +1099,89 @@ mod tests {
         let node = collections[0].nodes.first().expect("request node");
         let request = node.request().expect("request");
         assert_eq!(request.id, item_id);
-        assert_eq!(request.request.id, request_id);
+        let http = request.request.as_http().expect("http request");
+        assert_eq!(http.id, request_id);
+    }
+
+    #[test]
+    fn migrates_v2_http_requests_to_saved_request_data() {
+        let request = sample_request("Create User", "https://example.com/users");
+        let collection = Collection {
+            id: Uuid::new_v4(),
+            name: "Workspace".to_string(),
+            expanded: true,
+            nodes: vec![CollectionNode::Request(CollectionRequestNode {
+                id: Uuid::new_v4(),
+                // Simulate v2 on-disk shape: bare RequestData JSON inside node
+                request: SavedRequestData::Http(request.clone()),
+            })],
+        };
+        // Encode as v2 with bare request objects (no request_kind).
+        let bare = serde_json::json!({
+            "version": 2,
+            "workspaces": {
+                (default_workspace_id().to_string()): [{
+                    "id": collection.id,
+                    "name": collection.name,
+                    "expanded": true,
+                    "nodes": [{
+                        "kind": "request",
+                        "id": collection.nodes[0].id(),
+                        "request": {
+                            "id": request.id,
+                            "name": request.name,
+                            "url": request.url,
+                            "method": "Post",
+                            "headers": [{"key":"Content-Type","value":"application/json","enabled":true}],
+                            "body": {"Json": "{\"ok\":true}"}
+                        }
+                    }]
+                }]
+            }
+        });
+        let encoded = bare.to_string();
+        let (workspaces, migrated) = deserialize_store(&encoded).expect("decode v2");
+        assert!(migrated);
+        let decoded = &workspaces[&default_workspace_id()];
+        let node = decoded[0].nodes[0].request().unwrap();
+        assert!(!node.request.is_websocket());
+        assert_eq!(node.request.as_http().unwrap().url, request.url);
+    }
+
+    #[test]
+    fn round_trips_websocket_saved_request() {
+        let ws = WebSocketRequestData {
+            id: Uuid::new_v4(),
+            name: "Chat WS".into(),
+            url: "ws://localhost:9001".into(),
+            params: vec![],
+            headers: vec![],
+            auth: Default::default(),
+            subprotocols: vec!["chat".into()],
+        };
+        let collection = Collection {
+            id: Uuid::new_v4(),
+            name: "WS".into(),
+            expanded: true,
+            nodes: vec![CollectionNode::Request(
+                CollectionRequestNode::new_websocket(ws.clone()),
+            )],
+        };
+        let store = CollectionsStore {
+            version: COLLECTIONS_STORAGE_VERSION,
+            workspaces: HashMap::from([(default_workspace_id(), vec![collection])]),
+        };
+        let encoded = serde_json::to_string(&store).unwrap();
+        let (workspaces, migrated) = deserialize_store(&encoded).unwrap();
+        assert!(!migrated);
+        let node = workspaces[&default_workspace_id()][0].nodes[0]
+            .request()
+            .unwrap();
+        assert!(node.is_websocket());
+        assert_eq!(
+            node.request.as_websocket().unwrap().subprotocols,
+            vec!["chat"]
+        );
     }
 
     #[test]
@@ -1067,7 +1216,13 @@ mod tests {
         let folder = decoded[0].nodes[0].folder().expect("folder");
         assert_eq!(folder.name, "Users");
         assert_eq!(
-            folder.children[0].request().expect("request").request.url,
+            folder.children[0]
+                .request()
+                .expect("request")
+                .request
+                .as_http()
+                .expect("http")
+                .url,
             request.url
         );
     }

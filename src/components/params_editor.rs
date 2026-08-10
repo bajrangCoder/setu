@@ -167,6 +167,25 @@ impl ParamsEditor {
         cx.notify();
     }
 
+    /// Replace all params from a simple list (e.g. loading a saved WebSocket request).
+    pub fn set_params(
+        &mut self,
+        params: &[(String, String, bool)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = params
+            .iter()
+            .map(|(key, value, enabled)| BulkKvEntry {
+                key: key.clone(),
+                value: value.clone(),
+                enabled: *enabled,
+            })
+            .collect();
+        self.replace_from_bulk_entries(entries, window, cx);
+        cx.notify();
+    }
+
     /// Add a new empty param row
     pub fn add_param(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let completion_engine = self.completion_engine.clone();

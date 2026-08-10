@@ -105,6 +105,7 @@ impl PanelTabBar {
 impl RenderOnce for PanelTabBar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
+        let align_end = self.align_end;
 
         div()
             .id("panel-tab-bar")
@@ -119,13 +120,16 @@ impl RenderOnce for PanelTabBar {
                     .border_b_1()
                     .border_color(theme.border)
             })
-            .when(self.align_end, |style| style.justify_end())
-            .overflow_x_scroll()
             .child(
                 div()
+                    .id("panel-tabs-scroll")
                     .flex()
                     .items_center()
+                    .flex_1()
+                    .min_w_0()
                     .gap(px(2.0))
+                    .overflow_x_scroll()
+                    .when(align_end, |style| style.justify_end())
                     .children(self.children),
             )
     }

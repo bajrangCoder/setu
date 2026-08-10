@@ -783,6 +783,39 @@ impl EnvironmentsEntity {
         self.changed(EnvironmentEvent::Changed, cx);
     }
 
+    /// Resolve a single template string against the effective environment.
+    pub fn resolve_value(
+        &self,
+        collection_id: Option<Uuid>,
+        template: &str,
+    ) -> Result<String, InterpolationError> {
+        let values = self.effective_values(collection_id);
+        let mut resolver = Resolver::new(values);
+        let resolved = resolver.resolve(template);
+        resolver.finish()?;
+        Ok(resolved)
+    }
+
+    /// Resolve headers only (keys and values).
+    pub fn resolve_headers(
+        &self,
+        collection_id: Option<Uuid>,
+        headers: &[Header],
+    ) -> Result<Vec<Header>, InterpolationError> {
+        let values = self.effective_values(collection_id);
+        let mut resolver = Resolver::new(values);
+        let headers = headers
+            .iter()
+            .map(|header| Header {
+                key: resolver.resolve(&header.key),
+                value: resolver.resolve(&header.value),
+                enabled: header.enabled,
+            })
+            .collect();
+        resolver.finish()?;
+        Ok(headers)
+    }
+
     pub fn resolve_request(
         &self,
         collection_id: Option<Uuid>,
