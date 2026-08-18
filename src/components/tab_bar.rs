@@ -5,6 +5,7 @@ use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 
 use crate::entities::HttpMethod;
 use crate::icons::IconName;
+use crate::motion;
 use crate::theme::method_color;
 
 #[derive(Clone, Debug)]
@@ -54,6 +55,7 @@ pub struct TabBar {
     tabs: Vec<TabInfo>,
     main_view: Entity<crate::views::MainView>,
     scroll_handle: ScrollHandle,
+    activation_progress: f32,
 }
 
 impl TabBar {
@@ -61,11 +63,13 @@ impl TabBar {
         tabs: Vec<TabInfo>,
         main_view: Entity<crate::views::MainView>,
         scroll_handle: ScrollHandle,
+        activation_progress: f32,
     ) -> Self {
         Self {
             tabs,
             main_view,
             scroll_handle,
+            activation_progress: activation_progress.clamp(0.0, 1.0),
         }
     }
 }
@@ -75,7 +79,7 @@ impl RenderOnce for TabBar {
         let theme = cx.theme();
         let main_view = self.main_view;
         let main_view_for_new = main_view.clone();
-
+        let activation_progress = self.activation_progress;
         div()
             .flex()
             .flex_row()
@@ -101,7 +105,7 @@ impl RenderOnce for TabBar {
                         let main_view_for_close = main_view.clone();
                         let main_view_for_context = main_view.clone();
 
-                        WorkspaceTab::new(tab, main_view_for_context, cx)
+                        WorkspaceTab::new(tab, main_view_for_context, activation_progress, cx)
                             .on_click(move |_, _, cx| {
                                 main_view_for_click
                                     .update(cx, |view, cx| view.switch_tab(index, cx));
@@ -142,12 +146,18 @@ struct WorkspaceTab {
     bg_hover: Hsla,
     text_active: Hsla,
     text_inactive: Hsla,
+    activation_progress: f32,
     on_click: Option<Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static>>,
     on_close: Option<Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static>>,
 }
 
 impl WorkspaceTab {
-    fn new(info: TabInfo, main_view: Entity<crate::views::MainView>, cx: &App) -> Self {
+    fn new(
+        info: TabInfo,
+        main_view: Entity<crate::views::MainView>,
+        activation_progress: f32,
+        cx: &App,
+    ) -> Self {
         let theme = cx.theme();
         Self {
             info,
@@ -156,6 +166,7 @@ impl WorkspaceTab {
             bg_hover: theme.accent,
             text_active: theme.foreground,
             text_inactive: theme.muted_foreground,
+            activation_progress,
             on_click: None,
             on_close: None,
         }
@@ -212,7 +223,11 @@ impl RenderOnce for WorkspaceTab {
         };
 
         let text_color = if is_active {
-            self.text_active
+            motion::mix(
+                self.text_inactive,
+                self.text_active,
+                self.activation_progress,
+            )
         } else {
             self.text_inactive
         };
@@ -228,10 +243,17 @@ impl RenderOnce for WorkspaceTab {
             .mx(px(2.0))
             .rounded(px(4.0))
             .cursor_pointer()
-            .when(is_active, |style| style.bg(self.bg_active))
+            .when(is_active, |style| {
+                style.bg(motion::mix(
+                    theme.secondary,
+                    self.bg_active,
+                    self.activation_progress,
+                ))
+            })
             .when(!is_active, |style| {
                 style.hover(|hover| hover.bg(self.bg_hover.opacity(0.3)))
             })
+            .active(|style| style.bg(self.bg_active.opacity(0.82)))
             .when_some(self.on_click, |element, callback| {
                 element.on_click(move |event, window, cx| callback(event, window, cx))
             })

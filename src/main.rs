@@ -27,6 +27,7 @@ mod entities;
 mod http;
 mod icons;
 mod importers;
+mod motion;
 mod theme;
 mod utils;
 mod views;

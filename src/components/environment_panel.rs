@@ -18,6 +18,7 @@ use crate::entities::{
     EnvironmentsEntity,
 };
 use crate::icons::IconName;
+use crate::motion;
 
 type NewEnvironmentCallback = Rc<dyn Fn(Option<Uuid>, &mut Window, &mut App) + 'static>;
 type ImportEnvironmentCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
@@ -257,10 +258,21 @@ impl EnvironmentPanel {
         let selected = self.selected_environment_id == Some(id);
         let active = self.environments.read(cx).is_active(id);
         let color = environment.color.accent();
+        let hover_key = SharedString::from(format!("environment-row-hover-{id}"));
+        let rest_bg = if selected {
+            theme.sidebar_accent
+        } else {
+            gpui::transparent_black()
+        };
+        let hover_bg = if selected {
+            theme.sidebar_accent
+        } else {
+            theme.sidebar_accent.opacity(0.55)
+        };
         let this_for_select = this.clone();
         let on_open = self.on_open_environment.clone();
 
-        div()
+        let row = div()
             .id(SharedString::from(format!("environment-row-{id}")))
             .h(px(32.0))
             .px(px(8.0))
@@ -269,10 +281,8 @@ impl EnvironmentPanel {
             .gap(px(6.0))
             .rounded(px(5.0))
             .cursor_pointer()
-            .when(selected, |element| element.bg(theme.sidebar_accent))
-            .when(!selected, |element| {
-                element.hover(|element| element.bg(theme.sidebar_accent.opacity(0.55)))
-            })
+            .bg(motion::hover_blend(&hover_key, rest_bg, hover_bg))
+            .on_hover(motion::hover_listener(hover_key))
             .on_click(move |_, window, cx| {
                 this_for_select.update(cx, |panel, cx| {
                     panel.select_environment(id, cx);
@@ -305,8 +315,12 @@ impl EnvironmentPanel {
                     })
                     .child(environment.name.clone()),
             )
-            .child(self.render_environment_menu(environment, selected, this))
-            .into_any_element()
+            .child(self.render_environment_menu(environment, selected, this));
+
+        motion::section_in(
+            SharedString::from(format!("environment-row-reveal-{id}")),
+            row,
+        )
     }
 
     fn render_active_stack(&self, cx: &App) -> AnyElement {

@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::entities::{CollectionsEntity, HistoryEntity, HistoryRow};
 use crate::icons::IconName;
+use crate::motion;
 
 use super::collections_panel::CollectionsPanel;
 use super::environment_panel::EnvironmentPanel;
@@ -33,6 +34,7 @@ pub struct AppSidebar {
     history_rows_initialized: bool,
     history_filter: HistoryFilter,
     history_group_by: HistoryGroupBy,
+    tab_transition_progress: f32,
     on_tab_change: Option<Rc<dyn Fn(SidebarTab, &mut Window, &mut App) + 'static>>,
     on_load_history_request: Option<Rc<dyn Fn(Uuid, &mut Window, &mut App) + 'static>>,
     on_delete_history_entry: Option<Rc<dyn Fn(Uuid, &mut Window, &mut App) + 'static>>,
@@ -76,6 +78,7 @@ impl AppSidebar {
             history_rows_initialized,
             history_filter: HistoryFilter::All,
             history_group_by: HistoryGroupBy::Time,
+            tab_transition_progress: 1.0,
             on_tab_change: None,
             on_load_history_request: None,
             on_delete_history_entry: None,
@@ -99,6 +102,11 @@ impl AppSidebar {
 
     pub fn active_tab(mut self, tab: SidebarTab) -> Self {
         self.active_tab = tab;
+        self
+    }
+
+    pub fn tab_transition_progress(mut self, progress: f32) -> Self {
+        self.tab_transition_progress = progress;
         self
     }
 
@@ -372,6 +380,7 @@ impl AppSidebar {
     ) -> AnyElement {
         let is_active = self.active_tab == tab;
         let handler = self.on_tab_change.clone();
+        let activation_progress = self.tab_transition_progress.clamp(0.0, 1.0);
 
         div()
             .id(match tab {
@@ -385,10 +394,13 @@ impl AppSidebar {
             .size(px(40.0))
             .cursor_pointer()
             .rounded(px(8.0))
-            .when(is_active, |el| el.bg(theme.primary.opacity(0.15)))
+            .when(is_active, |el| {
+                el.bg(theme.primary.opacity(0.15 * activation_progress))
+            })
             .hover(|el| el.bg(theme.muted))
+            .active(|el| el.bg(theme.primary.opacity(0.2)))
             .child(Icon::new(icon).size(px(20.0)).text_color(if is_active {
-                theme.primary
+                motion::mix(theme.muted_foreground, theme.primary, activation_progress)
             } else {
                 theme.muted_foreground
             }))

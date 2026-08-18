@@ -2,12 +2,15 @@ use gpui::prelude::*;
 use gpui::{App, ClickEvent, IntoElement, Styled, Window, div, px};
 use gpui_component::ActiveTheme;
 
+use crate::motion;
+
 pub type OnTabClickCallback = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 #[derive(IntoElement)]
 pub struct PanelTab {
     label: &'static str,
     is_active: bool,
+    activation_progress: f32,
     on_click: Option<OnTabClickCallback>,
 }
 
@@ -16,12 +19,18 @@ impl PanelTab {
         Self {
             label,
             is_active: false,
+            activation_progress: 1.0,
             on_click: None,
         }
     }
 
     pub fn active(mut self, active: bool) -> Self {
         self.is_active = active;
+        self
+    }
+
+    pub fn activation_progress(mut self, progress: f32) -> Self {
+        self.activation_progress = progress.clamp(0.0, 1.0);
         self
     }
 
@@ -38,6 +47,7 @@ impl RenderOnce for PanelTab {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let is_active = self.is_active;
+        let activation_progress = self.activation_progress;
 
         div()
             .id(self.label)
@@ -56,13 +66,24 @@ impl RenderOnce for PanelTab {
                 gpui::FontWeight::NORMAL
             })
             .when(is_active, |style| {
-                style.bg(theme.muted).text_color(theme.foreground)
+                style
+                    .bg(motion::mix(
+                        theme.secondary,
+                        theme.muted,
+                        activation_progress,
+                    ))
+                    .text_color(motion::mix(
+                        theme.muted_foreground,
+                        theme.foreground,
+                        activation_progress,
+                    ))
             })
             .when(!is_active, |style| {
                 style
                     .text_color(theme.muted_foreground)
                     .hover(|hover| hover.bg(theme.muted.opacity(0.5)))
             })
+            .active(|style| style.bg(theme.muted.opacity(0.78)))
             .when_some(self.on_click, |element, callback| {
                 element.on_click(move |event, window, cx| callback(event, window, cx))
             })

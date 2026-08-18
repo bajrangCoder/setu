@@ -14,6 +14,7 @@ use crate::entities::{
     HistoryEntity, HistoryGroupKey, HistoryRow, HistoryRowEntry, SidebarLoadState, TimeGroup,
 };
 use crate::icons::IconName;
+use crate::motion;
 use crate::theme::method_color;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -159,6 +160,7 @@ impl HistoryPanel {
         };
 
         let list_hover = theme.list_hover;
+        let hover_key = gpui::SharedString::from(format!("history-group-hover-{}", group.label()));
 
         div()
             .id(gpui::SharedString::from(format!(
@@ -174,7 +176,12 @@ impl HistoryPanel {
             .px(px(12.0))
             .cursor_pointer()
             .rounded(px(6.0))
-            .hover(move |s| s.bg(list_hover))
+            .bg(motion::hover_blend(
+                &hover_key,
+                gpui::transparent_black(),
+                list_hover,
+            ))
+            .on_hover(motion::hover_listener(hover_key))
             .child(
                 Icon::new(chevron_icon)
                     .size(px(14.0))
@@ -216,6 +223,7 @@ impl HistoryPanel {
         };
 
         let list_hover = theme.list_hover;
+        let hover_key = gpui::SharedString::from(format!("url-group-hover-{domain}"));
 
         div()
             .id(gpui::SharedString::from(format!("url-group-{}", domain)))
@@ -228,7 +236,12 @@ impl HistoryPanel {
             .px(px(12.0))
             .cursor_pointer()
             .rounded(px(6.0))
-            .hover(move |s| s.bg(list_hover))
+            .bg(motion::hover_blend(
+                &hover_key,
+                gpui::transparent_black(),
+                list_hover,
+            ))
+            .on_hover(motion::hover_listener(hover_key))
             .child(
                 Icon::new(chevron_icon)
                     .size(px(14.0))
@@ -296,6 +309,7 @@ impl HistoryPanel {
         let danger_color = theme.danger;
         let foreground = theme.foreground;
         let list_hover = theme.list_hover;
+        let hover_key = gpui::SharedString::from(format!("history-entry-hover-{entry_id}"));
 
         div()
             .id(("history-item", entry_key))
@@ -310,7 +324,12 @@ impl HistoryPanel {
             .px(px(12.0))
             .cursor_pointer()
             .rounded(px(6.0))
-            .hover(|el| el.bg(list_hover))
+            .bg(motion::hover_blend(
+                &hover_key,
+                gpui::transparent_black(),
+                list_hover,
+            ))
+            .on_hover(motion::hover_listener(hover_key))
             .child(
                 div()
                     .min_w(px(36.0))
@@ -495,18 +514,24 @@ impl RenderOnce for HistoryPanel {
                                 &list_theme,
                                 history.clone(),
                             ),
-                            HistoryRow::Entry(entry) => Self::render_history_item(
-                                row_index,
-                                entry,
-                                &list_theme,
-                                if entry.is_websocket {
-                                    list_theme.primary
-                                } else {
-                                    method_color(&entry.method, cx)
-                                },
-                                on_load.clone(),
-                                on_delete.clone(),
-                                on_star.clone(),
+                            HistoryRow::Entry(entry) => motion::section_in(
+                                gpui::SharedString::from(format!(
+                                    "history-row-reveal-{}",
+                                    entry.id
+                                )),
+                                Self::render_history_item(
+                                    row_index,
+                                    entry,
+                                    &list_theme,
+                                    if entry.is_websocket {
+                                        list_theme.primary
+                                    } else {
+                                        method_color(&entry.method, cx)
+                                    },
+                                    on_load.clone(),
+                                    on_delete.clone(),
+                                    on_star.clone(),
+                                ),
                             ),
                         })
                         .collect::<Vec<_>>()

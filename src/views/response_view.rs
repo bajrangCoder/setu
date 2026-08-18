@@ -25,6 +25,7 @@ use crate::entities::{
     ResponseTextSnapshot,
 };
 use crate::icons::IconName;
+use crate::motion::{self, TabTransition};
 use gpui_component::ActiveTheme;
 use gpui_component::Icon;
 
@@ -276,6 +277,7 @@ fn should_virtualize_response_text(content: &str) -> bool {
 pub struct ResponseView {
     pub response: Entity<ResponseEntity>,
     active_tab: ResponseTab,
+    tab_transition: TabTransition,
     body_display: Option<PreparedTextDisplay>,
     raw_display: Option<PreparedTextDisplay>,
     requested_body: Option<ResponseTextKey>,
@@ -307,6 +309,7 @@ impl ResponseView {
         Self {
             response,
             active_tab: ResponseTab::Body,
+            tab_transition: TabTransition::default(),
             body_display: None,
             raw_display: None,
             requested_body: None,
@@ -578,7 +581,11 @@ impl ResponseView {
     }
 
     pub fn set_tab(&mut self, tab: ResponseTab, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            return;
+        }
         self.active_tab = tab;
+        self.tab_transition.restart();
         cx.notify();
     }
 
@@ -1006,6 +1013,10 @@ impl Render for ResponseView {
             }
         }
 
+        let reduced_motion = motion::reduced_motion(cx);
+        if self.tab_transition.active(reduced_motion) {
+            window.request_animation_frame();
+        }
         let theme = cx.theme();
         let response = self.response.read(cx);
 
@@ -1129,6 +1140,7 @@ impl ResponseView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let this = cx.entity().clone();
+        let activation_progress = self.tab_transition.progress(motion::reduced_motion(cx));
 
         div()
             .flex()
@@ -1166,7 +1178,7 @@ impl ResponseView {
                                     .child(data.formatted_size()),
                             ),
                     )
-                    .child(self.render_tabs(theme, this)),
+                    .child(self.render_tabs(theme, this, activation_progress)),
             )
             // Content - fills remaining space
             .child(
@@ -1184,6 +1196,7 @@ impl ResponseView {
         &self,
         _theme: &gpui_component::theme::ThemeColor,
         this: Entity<ResponseView>,
+        activation_progress: f32,
     ) -> impl IntoElement {
         use crate::components::{PanelTab, PanelTabBar};
 
@@ -1193,6 +1206,7 @@ impl ResponseView {
             .child(
                 PanelTab::new("Body")
                     .active(self.active_tab == ResponseTab::Body)
+                    .activation_progress(activation_progress)
                     .on_click({
                         let this = this.clone();
                         move |_event, _window, cx| {
@@ -1203,6 +1217,7 @@ impl ResponseView {
             .child(
                 PanelTab::new("Raw")
                     .active(self.active_tab == ResponseTab::Raw)
+                    .activation_progress(activation_progress)
                     .on_click({
                         let this = this.clone();
                         move |_event, _window, cx| {
@@ -1213,6 +1228,7 @@ impl ResponseView {
             .child(
                 PanelTab::new("Headers")
                     .active(self.active_tab == ResponseTab::Headers)
+                    .activation_progress(activation_progress)
                     .on_click({
                         let this = this.clone();
                         move |_event, _window, cx| {

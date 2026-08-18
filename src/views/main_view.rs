@@ -38,6 +38,7 @@ use crate::entities::{
 use crate::http::{HttpClient, InFlightRequest};
 use crate::icons::IconName;
 use crate::importers::{ImportRegistry, ImportWarning, ImportedPayload};
+use crate::motion::{self, Spring, TabTransition};
 use crate::utils::{close_dialog, open_dialog};
 use crate::views::environment_view::EnvironmentView;
 use crate::views::request_view::RequestView;
@@ -241,6 +242,8 @@ pub struct MainView {
     active_tab_index: usize,
     next_tab_id: u64,
     tab_scroll_handle: ScrollHandle,
+    tab_transition: TabTransition,
+    last_rendered_tab_id: Option<TabId>,
 
     // Command palette (shared across tabs)
     command_palette: Entity<CommandPaletteView>,
@@ -257,6 +260,8 @@ pub struct MainView {
     // UI state
     sidebar_visible: bool,
     sidebar_width: f32,
+    sidebar_tween: Spring,
+    sidebar_tab_transition: TabTransition,
     sidebar_tab: SidebarTab,
     history_search: Option<Entity<InputState>>,
     collections_search: Option<Entity<InputState>>,
@@ -355,6 +360,11 @@ impl MainView {
         })
         .detach();
         let (ui_preferences, ui_preferences_store) = UiPreferencesStore::load();
+        let initial_sidebar_width = if ui_preferences.sidebar_visible {
+            ui_preferences.sidebar_width
+        } else {
+            0.0
+        };
         let stacked_split_state = cx.new(|_| ResizableState::default());
         let side_by_side_split_state = cx.new(|_| ResizableState::default());
 
@@ -383,6 +393,8 @@ impl MainView {
             active_tab_index: 0,
             next_tab_id: 1,
             tab_scroll_handle: ScrollHandle::new(),
+            tab_transition: TabTransition::default(),
+            last_rendered_tab_id: Some(TabId(0)),
             command_palette,
             history,
             collections,
@@ -393,6 +405,8 @@ impl MainView {
             http_client,
             sidebar_visible: ui_preferences.sidebar_visible,
             sidebar_width: ui_preferences.sidebar_width,
+            sidebar_tween: Spring::new(initial_sidebar_width),
+            sidebar_tab_transition: TabTransition::default(),
             sidebar_tab: SidebarTab::History,
             history_search: None,
             collections_search: None,
@@ -626,7 +640,34 @@ impl MainView {
 
     /// Set sidebar tab
     pub fn set_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        if self.sidebar_tab == tab {
+            return;
+        }
         self.sidebar_tab = tab;
+        self.sidebar_tab_transition.restart();
+        if self.sidebar_visible {
+            self.sidebar_tween.animate_to(self.sidebar_target_width());
+        }
+        cx.notify();
+    }
+
+    fn sidebar_target_width(&self) -> f32 {
+        if self.sidebar_tab == SidebarTab::Environments {
+            self.sidebar_width.max(340.0)
+        } else {
+            self.sidebar_width
+        }
+    }
+
+    fn show_sidebar(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        if self.sidebar_tab != tab {
+            self.sidebar_tab_transition.restart();
+        }
+        self.sidebar_tab = tab;
+        self.sidebar_visible = true;
+        self.ui_preferences.sidebar_visible = true;
+        self.sidebar_tween.animate_to(self.sidebar_target_width());
+        self.persist_ui_preferences();
         cx.notify();
     }
 
@@ -2652,8 +2693,7 @@ impl MainView {
                                 view.environment_panel.update(cx, |panel, cx| {
                                     panel.select_environment(environment_id, cx);
                                 });
-                                view.sidebar_visible = true;
-                                view.sidebar_tab = SidebarTab::Environments;
+                                view.show_sidebar(SidebarTab::Environments, cx);
                                 ImportSummary {
                                     provider: result.provider,
                                     item_kind: "Environment",
@@ -3045,6 +3085,12 @@ impl MainView {
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_visible = !self.sidebar_visible;
+        let target = if self.sidebar_visible {
+            self.sidebar_target_width()
+        } else {
+            0.0
+        };
+        self.sidebar_tween.animate_to(target);
         self.ui_preferences.sidebar_visible = self.sidebar_visible;
         self.persist_ui_preferences();
         cx.notify();
@@ -3075,11 +3121,10 @@ impl MainView {
     }
 
     pub fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.command_palette.read(cx).is_open() {
+        if self.command_palette.read(cx).is_mounted() {
             self.command_palette.update(cx, |palette, cx| {
-                palette.close(cx);
+                palette.close_animated(window, cx);
             });
-            close_dialog(window, cx);
             return;
         }
 
@@ -3099,6 +3144,10 @@ impl MainView {
                 .p_0()
                 .overflow_hidden()
                 .close_button(false)
+                .keyboard(false)
+                .overlay_closable(false)
+                .bg(gpui::transparent_black())
+                .border_color(gpui::transparent_black())
                 .on_close(move |_, window, cx| {
                     palette_for_close.update(cx, |palette, cx| palette.close(cx));
                     app_focus_for_close.focus(window, cx);
@@ -3429,10 +3478,29 @@ impl Render for MainView {
         // Ensure sidebar search inputs are initialized
         self.ensure_sidebar_inputs(window, cx);
 
+        let active_tab_id = self.active_tab().map(|tab| tab.id);
+        if active_tab_id != self.last_rendered_tab_id {
+            self.last_rendered_tab_id = active_tab_id;
+            self.tab_transition.restart();
+        }
+
         let theme = cx.theme().clone();
         let viewport_width = window.viewport_size().width;
+        let reduced_motion = motion::reduced_motion(cx);
+        let sidebar_render_width = self.sidebar_tween.value(reduced_motion);
+        let sidebar_motion_active = !self.sidebar_tween.settled(reduced_motion);
+        let tab_transition_progress = self.tab_transition.progress(reduced_motion);
+        let tab_transition_active = self.tab_transition.active(reduced_motion);
+        let sidebar_tab_transition_progress = self.sidebar_tab_transition.progress(reduced_motion);
+        let sidebar_tab_transition_active = self.sidebar_tab_transition.active(reduced_motion);
+        let sidebar_mounted = self.sidebar_tween.target() > 0.0 || sidebar_motion_active;
+        let sidebar_min_width = if self.sidebar_tab == SidebarTab::Environments {
+            340.0
+        } else {
+            200.0
+        };
         let show_sidebar_rail = self.sidebar_visible && viewport_width < px(960.0);
-        let show_full_sidebar = self.sidebar_visible && !show_sidebar_rail;
+        let show_full_sidebar = sidebar_mounted && viewport_width >= px(960.0);
         let effective_layout = if viewport_width < px(1050.0) {
             RequestResponseLayout::Stacked
         } else {
@@ -3551,7 +3619,7 @@ impl Render for MainView {
             });
         });
 
-        div()
+        let root = div()
             .id("main-view")
             .key_context("MainView")
             .track_focus(&self.focus_handle)
@@ -3761,11 +3829,6 @@ impl Render for MainView {
                     .clone()
                     .expect("collections_search should be initialized");
                 let sidebar_tab = self.sidebar_tab;
-                let sidebar_render_width = if sidebar_tab == SidebarTab::Environments {
-                    self.sidebar_width.max(340.0)
-                } else {
-                    self.sidebar_width
-                };
                 let history_filter = self.history_filter;
                 let history_group_by = self.history_group_by;
 
@@ -3793,6 +3856,7 @@ impl Render for MainView {
                         .w(px(sidebar_render_width))
                         .h_full()
                         .flex_shrink_0()
+                        .overflow_hidden()
                         .child(
                             AppSidebar::new(
                                 history,
@@ -3804,6 +3868,7 @@ impl Render for MainView {
                                 self.history_rows_initialized,
                             )
                             .active_tab(sidebar_tab)
+                            .tab_transition_progress(sidebar_tab_transition_progress)
                             .history_filter(history_filter)
                             .history_group_by(history_group_by)
                             .on_tab_change(move |tab, _window, cx| {
@@ -3937,7 +4002,7 @@ impl Render for MainView {
                         ),
                 )
             })
-            .when(show_full_sidebar, |el| {
+            .when(show_full_sidebar && self.sidebar_visible, |el| {
                 let border_color = theme.border;
                 let this_for_resize = this.clone();
                 el.child(
@@ -3966,9 +4031,10 @@ impl Render for MainView {
                                           _window,
                                           cx| {
                                         let pos: f32 = event.event.position.x.into();
-                                        let new_width = pos.clamp(200.0, 500.0);
+                                        let new_width = pos.clamp(sidebar_min_width, 500.0);
                                         this_for_resize.update(cx, |view, cx| {
                                             view.sidebar_width = new_width;
+                                            view.sidebar_tween.set_immediate(new_width);
                                             view.ui_preferences.sidebar_width = new_width;
                                             view.persist_ui_preferences();
                                             cx.notify();
@@ -3993,6 +4059,7 @@ impl Render for MainView {
                         tab_infos,
                         this.clone(),
                         self.tab_scroll_handle.clone(),
+                        tab_transition_progress,
                     ))
                     // Content - vertical resizable split between request and response panels or environment view
                     .child(div().flex_1().flex().flex_col().overflow_hidden().child(
@@ -4037,7 +4104,17 @@ impl Render for MainView {
             .children(Root::render_dialog_layer(window, cx))
             // Notification layer - renders notifications on top of everything
             .children(Root::render_notification_layer(window, cx))
-            .into_any_element()
+            .into_any_element();
+
+        if sidebar_motion_active
+            || tab_transition_active
+            || sidebar_tab_transition_active
+            || motion::hover_fades_active()
+        {
+            window.request_animation_frame();
+        }
+
+        root
     }
 }
 
@@ -4521,10 +4598,7 @@ impl MainView {
                                         .icon(IconName::Package)
                                         .on_click(move |_, _, cx| {
                                             this_for_manage.update(cx, |view, cx| {
-                                                view.sidebar_visible = true;
-                                                view.ui_preferences.sidebar_visible = true;
-                                                view.persist_ui_preferences();
-                                                view.set_sidebar_tab(SidebarTab::Environments, cx);
+                                                view.show_sidebar(SidebarTab::Environments, cx);
                                             });
                                         }),
                                 )

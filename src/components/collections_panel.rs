@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::entities::{CollectionNode, CollectionsEntity, HttpMethod, SidebarLoadState};
 use crate::icons::IconName;
+use crate::motion;
 use crate::theme::method_color;
 
 #[derive(Clone, Default)]
@@ -692,7 +693,12 @@ impl CollectionsPanel {
             .py(px(5.0))
             .cursor_pointer()
             .rounded(px(6.0))
-            .hover(|this| this.bg(theme.list_hover))
+            .bg(motion::hover_blend(
+                &row_id,
+                gpui::transparent_black(),
+                theme.list_hover,
+            ))
+            .on_hover(motion::hover_listener(row_id.clone()))
             .on_click(move |_, window, cx| {
                 if let Some(ref handler) = callbacks_for_toggle.on_toggle_collection_expand {
                     handler(collection_id, window, cx);
@@ -791,7 +797,12 @@ impl CollectionsPanel {
             .py(px(5.0))
             .cursor_pointer()
             .rounded(px(6.0))
-            .hover(|this| this.bg(theme.list_hover))
+            .bg(motion::hover_blend(
+                &row_id,
+                gpui::transparent_black(),
+                theme.list_hover,
+            ))
+            .on_hover(motion::hover_listener(row_id.clone()))
             .on_click(move |_, window, cx| {
                 if let Some(ref handler) = callbacks_for_toggle.on_toggle_node_expand {
                     handler(collection_id, node_id, window, cx);
@@ -907,7 +918,12 @@ impl CollectionsPanel {
             .py(px(5.0))
             .cursor_pointer()
             .rounded(px(6.0))
-            .hover(|this| this.bg(theme.list_hover))
+            .bg(motion::hover_blend(
+                &row_id,
+                gpui::transparent_black(),
+                theme.list_hover,
+            ))
+            .on_hover(motion::hover_listener(row_id.clone()))
             .on_click(move |_, window, cx| {
                 if let Some(ref handler) = callbacks_for_load.on_load_request {
                     handler(collection_id, request_id, window, cx);
@@ -983,17 +999,20 @@ impl CollectionsPanel {
                 name,
                 expanded,
                 has_children,
-            } => Self::render_folder_row(
-                window,
-                cx,
-                *collection_id,
-                *id,
-                name,
-                *expanded,
-                *has_children,
-                depth,
-                theme,
-                callbacks,
+            } => motion::section_in(
+                SharedString::from(format!("collection-folder-reveal-{id}")),
+                Self::render_folder_row(
+                    window,
+                    cx,
+                    *collection_id,
+                    *id,
+                    name,
+                    *expanded,
+                    *has_children,
+                    depth,
+                    theme,
+                    callbacks,
+                ),
             ),
             CollectionTreeRow::Request {
                 collection_id,
@@ -1001,17 +1020,20 @@ impl CollectionsPanel {
                 name,
                 method_label,
                 is_websocket,
-            } => Self::render_request_row(
-                window,
-                cx,
-                *collection_id,
-                *id,
-                name,
-                method_label,
-                *is_websocket,
-                depth,
-                theme,
-                callbacks,
+            } => motion::section_in(
+                SharedString::from(format!("collection-request-reveal-{id}")),
+                Self::render_request_row(
+                    window,
+                    cx,
+                    *collection_id,
+                    *id,
+                    name,
+                    method_label,
+                    *is_websocket,
+                    depth,
+                    theme,
+                    callbacks,
+                ),
             ),
         }
     }

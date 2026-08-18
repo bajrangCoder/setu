@@ -3,6 +3,8 @@ use gpui::{App, IntoElement, Styled, Window, div, px};
 use gpui_component::ActiveTheme;
 use std::rc::Rc;
 
+use crate::motion;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProtocolType {
     #[default]
@@ -75,6 +77,17 @@ impl RenderOnce for ProtocolSelector {
                 let is_selected = protocol == selected;
                 let is_available = protocol.is_available();
                 let on_change = on_change.clone();
+                let hover_key = format!("protocol-selector-{}", protocol.label());
+                let rest_color = if is_selected {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                };
+                let hover_color = if is_available && !is_selected {
+                    theme.secondary_foreground
+                } else {
+                    rest_color
+                };
 
                 div()
                     .id(protocol.label())
@@ -90,17 +103,10 @@ impl RenderOnce for ProtocolSelector {
                     } else {
                         gpui::CursorStyle::Arrow
                     })
-                    .when(is_selected, |style| {
-                        style.bg(theme.popover).text_color(theme.foreground)
-                    })
-                    .when(!is_selected && is_available, |style| {
-                        style
-                            .text_color(theme.muted_foreground)
-                            .hover(|hover| hover.text_color(theme.secondary_foreground))
-                    })
-                    .when(!is_available, |style| {
-                        style.text_color(theme.muted_foreground).opacity(0.6)
-                    })
+                    .when(is_selected, |style| style.bg(theme.popover))
+                    .when(!is_available, |style| style.opacity(0.6))
+                    .text_color(motion::hover_blend(&hover_key, rest_color, hover_color))
+                    .on_hover(motion::hover_listener(hover_key))
                     .text_size(px(11.0))
                     .font_weight(if is_selected {
                         gpui::FontWeight::MEDIUM

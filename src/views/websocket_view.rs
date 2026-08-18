@@ -29,6 +29,7 @@ use crate::entities::{
     append_query_params, parse_subprotocols, validate_ws_url,
 };
 use crate::icons::IconName;
+use crate::motion::{self, TabTransition};
 use crate::websocket::{WebSocketClient, WebSocketConnectConfig, WebSocketEvent, WebSocketSession};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,6 +55,7 @@ pub struct WebSocketView {
     url_input: Option<Entity<InputState>>,
     subprotocol_input: Option<Entity<InputState>>,
     active_tab: WebSocketTab,
+    tab_transition: TabTransition,
     params_editor: Option<Entity<ParamsEditor>>,
     header_editor: Option<Entity<HeaderEditor>>,
     auth_editor: Option<Entity<AuthEditor>>,
@@ -104,6 +106,7 @@ impl WebSocketView {
             url_input: None,
             subprotocol_input: None,
             active_tab: WebSocketTab::Messages,
+            tab_transition: TabTransition::default(),
             params_editor: None,
             header_editor: None,
             auth_editor: None,
@@ -128,6 +131,15 @@ impl WebSocketView {
 
     pub fn connection_state(&self) -> WebSocketConnectionState {
         self.session.connection_state
+    }
+
+    fn set_tab(&mut self, tab: WebSocketTab, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            return;
+        }
+        self.active_tab = tab;
+        self.tab_transition.restart();
+        cx.notify();
     }
 
     pub fn current_url(&self, cx: &App) -> String {
@@ -343,7 +355,7 @@ impl WebSocketView {
                 self.session.on_connected(generation, meta);
                 self.copy_current_transcript(&mut result);
                 self.record_history(generation, result, cx);
-                self.active_tab = WebSocketTab::Messages;
+                self.set_tab(WebSocketTab::Messages, cx);
                 self.composer.update(cx, |c, cx| c.set_can_send(true, cx));
             }
             WebSocketEvent::Sent(payload) => {
@@ -676,6 +688,11 @@ impl Render for WebSocketView {
             self.flush_composer(window, cx);
         }
 
+        let reduced_motion = motion::reduced_motion(cx);
+        let tab_transition_progress = self.tab_transition.progress(reduced_motion);
+        if self.tab_transition.active(reduced_motion) {
+            window.request_animation_frame();
+        }
         let theme = cx.theme();
         let state = self.session.connection_state;
         let this = cx.entity().clone();
@@ -915,10 +932,10 @@ impl Render for WebSocketView {
                         let this = this.clone();
                         PanelTab::new("Messages")
                             .active(active_tab == WebSocketTab::Messages)
+                            .activation_progress(tab_transition_progress)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |view, cx| {
-                                    view.active_tab = WebSocketTab::Messages;
-                                    cx.notify();
+                                    view.set_tab(WebSocketTab::Messages, cx);
                                 });
                             })
                     })
@@ -926,10 +943,10 @@ impl Render for WebSocketView {
                         let this = this.clone();
                         PanelTab::new("Params")
                             .active(active_tab == WebSocketTab::Params)
+                            .activation_progress(tab_transition_progress)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |view, cx| {
-                                    view.active_tab = WebSocketTab::Params;
-                                    cx.notify();
+                                    view.set_tab(WebSocketTab::Params, cx);
                                 });
                             })
                     })
@@ -937,10 +954,10 @@ impl Render for WebSocketView {
                         let this = this.clone();
                         PanelTab::new("Headers")
                             .active(active_tab == WebSocketTab::Headers)
+                            .activation_progress(tab_transition_progress)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |view, cx| {
-                                    view.active_tab = WebSocketTab::Headers;
-                                    cx.notify();
+                                    view.set_tab(WebSocketTab::Headers, cx);
                                 });
                             })
                     })
@@ -948,10 +965,10 @@ impl Render for WebSocketView {
                         let this = this.clone();
                         PanelTab::new("Auth")
                             .active(active_tab == WebSocketTab::Auth)
+                            .activation_progress(tab_transition_progress)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |view, cx| {
-                                    view.active_tab = WebSocketTab::Auth;
-                                    cx.notify();
+                                    view.set_tab(WebSocketTab::Auth, cx);
                                 });
                             })
                     })
@@ -959,10 +976,10 @@ impl Render for WebSocketView {
                         let this = this.clone();
                         PanelTab::new("Settings")
                             .active(active_tab == WebSocketTab::Settings)
+                            .activation_progress(tab_transition_progress)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |view, cx| {
-                                    view.active_tab = WebSocketTab::Settings;
-                                    cx.notify();
+                                    view.set_tab(WebSocketTab::Settings, cx);
                                 });
                             })
                     }),

@@ -6,8 +6,10 @@ use gpui::{
 
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme, WindowExt};
+use std::time::Instant;
 
 use crate::icons::IconName;
+use crate::motion;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandId {
@@ -260,6 +262,9 @@ pub struct CommandPaletteView {
     input_state: Option<Entity<InputState>>,
     query: String,
     scroll_handle: ScrollHandle,
+    closing_at: Option<Instant>,
+    close_epoch: u64,
+    pending_command: Option<CommandId>,
 }
 
 impl CommandPaletteView {
@@ -287,6 +292,9 @@ impl CommandPaletteView {
             input_state: None,
             query: String::new(),
             scroll_handle: ScrollHandle::new(),
+            closing_at: None,
+            close_epoch: 0,
+            pending_command: None,
         }
     }
 
@@ -318,7 +326,10 @@ impl CommandPaletteView {
     }
 
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.is_open = !self.is_open;
+        self.close_epoch = self.close_epoch.wrapping_add(1);
+        self.closing_at = None;
+        self.pending_command = None;
+        self.is_open = true;
         if self.is_open {
             self.query.clear();
             self.selected_index = 0;
@@ -340,19 +351,58 @@ impl CommandPaletteView {
         }
     }
 
-    pub fn is_open(&self) -> bool {
-        self.is_open
+    pub fn is_mounted(&self) -> bool {
+        self.is_open || self.closing_at.is_some()
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.is_open = false;
+        self.closing_at = None;
+        self.close_epoch = self.close_epoch.wrapping_add(1);
+        self.pending_command = None;
         cx.notify();
     }
 
-    fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close(cx);
-        window.close_dialog(cx);
-        self.app_focus_handle.focus(window, cx);
+    pub fn close_animated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_mounted() || self.closing_at.is_some() {
+            return;
+        }
+
+        self.is_open = false;
+        self.close_epoch = self.close_epoch.wrapping_add(1);
+        let epoch = self.close_epoch;
+
+        if motion::reduced_motion(cx) {
+            self.closing_at = None;
+            window.close_dialog(cx);
+            self.app_focus_handle.focus(window, cx);
+            if let Some(command) = self.pending_command.take() {
+                cx.emit(CommandPaletteEvent::ExecuteCommand(command));
+            }
+            cx.notify();
+            return;
+        }
+
+        self.closing_at = Some(Instant::now());
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(motion::MENU_OUT.duration)
+                .await;
+            let _ = this.update_in(cx, |palette, window, cx| {
+                if palette.close_epoch != epoch {
+                    return;
+                }
+                palette.closing_at = None;
+                window.close_dialog(cx);
+                palette.app_focus_handle.focus(window, cx);
+                if let Some(command) = palette.pending_command.take() {
+                    cx.emit(CommandPaletteEvent::ExecuteCommand(command));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refresh_filtered_indices(&mut self) {
@@ -402,10 +452,8 @@ impl CommandPaletteView {
     fn execute_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(command_index) = self.filtered_indices.get(self.selected_index) {
             let cmd_id = self.commands[*command_index].id;
-            self.is_open = false;
-            cx.emit(CommandPaletteEvent::ExecuteCommand(cmd_id));
-            cx.notify();
-            self.close_dialog(window, cx);
+            self.pending_command = Some(cmd_id);
+            self.close_animated(window, cx);
         }
     }
 
@@ -415,10 +463,8 @@ impl CommandPaletteView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.is_open = false;
-        cx.emit(CommandPaletteEvent::ExecuteCommand(command_id));
-        cx.notify();
-        self.close_dialog(window, cx);
+        self.pending_command = Some(command_id);
+        self.close_animated(window, cx);
     }
 }
 
@@ -432,7 +478,7 @@ impl Focusable for CommandPaletteView {
 
 impl Render for CommandPaletteView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.is_open {
+        if !self.is_mounted() {
             return div().into_any_element();
         }
 
@@ -452,15 +498,22 @@ impl Render for CommandPaletteView {
         let hover_bg = theme.list_hover;
         let selected_bg = theme.list_active;
         let is_empty = self.filtered_indices.is_empty();
+        let closing_progress = self.closing_at.map(|started| {
+            if motion::reduced_motion(cx) {
+                1.0
+            } else {
+                motion::MENU_OUT.elapsed_progress(started)
+            }
+        });
 
-        div()
+        let palette = div()
             .id("command-palette-container")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
                 match key {
                     "escape" => {
-                        this.close_dialog(window, cx);
+                        this.close_animated(window, cx);
                     }
                     "down" => {
                         if this.select_next() {
@@ -483,7 +536,16 @@ impl Render for CommandPaletteView {
             .w_full()
             .max_h(px(460.0))
             .overflow_hidden()
+            .occlude()
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(px(8.0))
+            .shadow_lg()
             .font_family(theme.font_family.clone())
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.close_animated(window, cx);
+            }))
             .child(
                 div()
                     .flex()
@@ -514,6 +576,13 @@ impl Render for CommandPaletteView {
                                 let cmd_id = cmd.id;
                                 let item_id: ElementId =
                                     SharedString::from(format!("cmd-{}", i)).into();
+                                let hover_key =
+                                    SharedString::from(format!("command-row-{:?}", cmd.id));
+                                let rest_bg = if is_selected {
+                                    selected_bg
+                                } else {
+                                    gpui::transparent_black()
+                                };
 
                                 div()
                                     .id(item_id)
@@ -524,8 +593,8 @@ impl Render for CommandPaletteView {
                                     .mx(px(6.0))
                                     .rounded(px(4.0))
                                     .cursor_pointer()
-                                    .when(is_selected, |style| style.bg(selected_bg))
-                                    .hover(|style| style.bg(hover_bg))
+                                    .bg(motion::hover_blend(&hover_key, rest_bg, hover_bg))
+                                    .on_hover(motion::hover_listener(hover_key))
                                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
                                         if this.selected_index != i {
                                             this.selected_index = i;
@@ -611,8 +680,13 @@ impl Render for CommandPaletteView {
                                     .child("↵"),
                             ),
                     ),
-            )
-            .into_any_element()
+            );
+
+        if let Some(progress) = closing_progress {
+            motion::dialog_out("command-palette-exit", progress, palette).into_any_element()
+        } else {
+            motion::dialog_in("command-palette-enter", palette).into_any_element()
+        }
     }
 }
 

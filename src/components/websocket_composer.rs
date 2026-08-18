@@ -22,6 +22,7 @@ use crate::completion::{
 use crate::components::{PanelTab, PanelTabBar};
 use crate::entities::compact_json;
 use crate::icons::IconName;
+use crate::motion::{self, TabTransition};
 
 const MAX_BINARY_SEND_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -45,6 +46,7 @@ impl ComposerMode {
 
 pub struct WebSocketComposer {
     mode: ComposerMode,
+    tab_transition: TabTransition,
     text_input: Option<Entity<InputState>>,
     binary_path: Option<String>,
     binary_bytes: Option<Bytes>,
@@ -70,6 +72,7 @@ impl WebSocketComposer {
     pub fn new(completion_engine: Option<CompletionEngine>, cx: &mut Context<Self>) -> Self {
         Self {
             mode: ComposerMode::Text,
+            tab_transition: TabTransition::default(),
             text_input: None,
             binary_path: None,
             binary_bytes: None,
@@ -149,6 +152,7 @@ impl WebSocketComposer {
             return;
         }
         self.mode = mode;
+        self.tab_transition.restart();
         // Recreate editor for syntax mode changes.
         if matches!(mode, ComposerMode::Text | ComposerMode::Json) {
             let existing = self
@@ -293,6 +297,11 @@ impl Render for WebSocketComposer {
         let this = cx.entity().clone();
         let can_send = self.can_send;
         let mode = self.mode;
+        let reduced_motion = motion::reduced_motion(cx);
+        let tab_transition_progress = self.tab_transition.progress(reduced_motion);
+        if self.tab_transition.active(reduced_motion) {
+            window.request_animation_frame();
+        }
         let send_variant = ButtonCustomVariant::new(cx)
             .color(hsla(168.0 / 360.0, 0.67, 0.47, 1.0))
             .foreground(theme.background)
@@ -342,6 +351,7 @@ impl Render for WebSocketComposer {
                             .child(
                                 PanelTab::new("Text")
                                     .active(mode == ComposerMode::Text)
+                                    .activation_progress(tab_transition_progress)
                                     .on_click({
                                         let this = this.clone();
                                         move |_, window, cx| {
@@ -354,6 +364,7 @@ impl Render for WebSocketComposer {
                             .child(
                                 PanelTab::new("JSON")
                                     .active(mode == ComposerMode::Json)
+                                    .activation_progress(tab_transition_progress)
                                     .on_click({
                                         let this = this.clone();
                                         move |_, window, cx| {
@@ -366,6 +377,7 @@ impl Render for WebSocketComposer {
                             .child(
                                 PanelTab::new("Binary")
                                     .active(mode == ComposerMode::Binary)
+                                    .activation_progress(tab_transition_progress)
                                     .on_click({
                                         let this = this.clone();
                                         move |_, window, cx| {

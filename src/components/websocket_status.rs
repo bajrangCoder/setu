@@ -5,6 +5,7 @@ use gpui::{App, Hsla, IntoElement, Styled, Window, div, hsla, px};
 use gpui_component::ActiveTheme;
 
 use crate::entities::{WebSocketConnectionState, WebSocketSessionState, format_byte_size};
+use crate::motion::{self, AnimationExt};
 
 #[derive(IntoElement)]
 pub struct WebSocketStatusBar {
@@ -57,8 +58,15 @@ impl RenderOnce for WebSocketStatusBar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let color = state_color(self.state);
+        let state_key: usize = match self.state {
+            WebSocketConnectionState::Disconnected => 0,
+            WebSocketConnectionState::Connecting => 1,
+            WebSocketConnectionState::Connected => 2,
+            WebSocketConnectionState::Closing => 3,
+        };
 
         div()
+            .relative()
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -124,6 +132,11 @@ impl RenderOnce for WebSocketStatusBar {
                         self.received_messages,
                         format_byte_size(self.received_bytes as usize)
                     )),
+            )
+            .with_animation(
+                ("websocket-status-change", state_key),
+                motion::STATUS_CHANGE.animation(),
+                |element, t| element.opacity(0.72 + 0.28 * t).top(px(1.0 * (1.0 - t))),
             )
     }
 }

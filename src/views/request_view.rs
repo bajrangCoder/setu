@@ -13,6 +13,7 @@ use crate::components::{
 };
 use crate::entities::{Header, MultipartField, RequestBody, RequestEntity, RequestEvent};
 use crate::icons::IconName;
+use crate::motion::{self, TabTransition};
 use gpui_component::{ActiveTheme, Icon};
 use std::collections::HashMap;
 
@@ -36,6 +37,7 @@ pub enum RequestTab {
 pub struct RequestView {
     pub request: Entity<RequestEntity>,
     active_tab: RequestTab,
+    tab_transition: TabTransition,
     body_editor: Option<Entity<InputState>>,
     body_type: BodyType,
     /// Last body type applied to the editor (for syntax highlighting)
@@ -68,6 +70,7 @@ impl RequestView {
         Self {
             request,
             active_tab: RequestTab::Body,
+            tab_transition: TabTransition::default(),
             body_editor: None,
             body_type: initial_body_type,
             last_applied_body_type: initial_body_type,
@@ -333,7 +336,11 @@ impl RequestView {
     }
 
     pub fn set_tab(&mut self, tab: RequestTab, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            return;
+        }
         self.active_tab = tab;
+        self.tab_transition.restart();
         cx.notify();
     }
 
@@ -661,8 +668,9 @@ impl RequestView {
         // Force header editor to rebuild from the request entity on next render.
         self.header_editor = None;
 
-        if !matches!(parsed.body, RequestBody::None) {
+        if !matches!(parsed.body, RequestBody::None) && self.active_tab != RequestTab::Body {
             self.active_tab = RequestTab::Body;
+            self.tab_transition.restart();
         }
 
         cx.notify();
@@ -679,6 +687,11 @@ impl Render for RequestView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_active_tab_state(window, cx);
 
+        let reduced_motion = motion::reduced_motion(cx);
+        let tab_transition_progress = self.tab_transition.progress(reduced_motion);
+        if self.tab_transition.active(reduced_motion) {
+            window.request_animation_frame();
+        }
         let theme = cx.theme();
         let this = cx.entity().clone();
 
@@ -690,7 +703,7 @@ impl Render for RequestView {
             .flex_1()
             .overflow_hidden()
             // Tab bar with click handlers
-            .child(self.render_tabs(&theme, this))
+            .child(self.render_tabs(&theme, this, tab_transition_progress))
             // Tab content
             .child(
                 div()
@@ -709,6 +722,7 @@ impl RequestView {
         &self,
         _theme: &gpui_component::theme::ThemeColor,
         this: Entity<RequestView>,
+        activation_progress: f32,
     ) -> impl IntoElement {
         use crate::components::{PanelTab, PanelTabBar};
 
@@ -716,6 +730,7 @@ impl RequestView {
             .child(
                 PanelTab::new("Body")
                     .active(self.active_tab == RequestTab::Body)
+                    .activation_progress(activation_progress)
                     .on_click({
                         let this = this.clone();
                         move |_event, _window, cx| {
@@ -726,6 +741,7 @@ impl RequestView {
             .child(
                 PanelTab::new("Params")
                     .active(self.active_tab == RequestTab::Params)
+                    .activation_progress(activation_progress)
                     .on_click({
                         let this = this.clone();
                         move |_event, _window, cx| {
@@ -736,6 +752,7 @@ impl RequestView {
             .child(
                 PanelTab::new("Headers")
                     .active(self.active_tab == RequestTab::Headers)
+                    .activation_progress(activation_progress)
                     .on_click({
                         let this = this.clone();
                         move |_event, _window, cx| {
@@ -746,6 +763,7 @@ impl RequestView {
             .child(
                 PanelTab::new("Auth")
                     .active(self.active_tab == RequestTab::Auth)
+                    .activation_progress(activation_progress)
                     .on_click({
                         let this = this.clone();
                         move |_event, _window, cx| {
